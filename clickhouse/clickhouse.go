@@ -359,6 +359,49 @@ func buildRow(keys []string, columns map[string]string, entry nginx.LogEntry, en
 	return row
 }
 
+// RowPreview describes the row Save would build for a log entry.
+type RowPreview struct {
+	// Columns holds the values keyed by ClickHouse column name. A nil value is
+	// stored as NULL in nullable columns and as the zero value in others.
+	Columns map[string]any
+	// Missing lists the sorted mapped log fields absent from the entry.
+	Missing []string
+	// Invalid lists the sorted mapped log fields whose value can't be
+	// converted, such as text in a numeric field.
+	Invalid []string
+}
+
+// Preview returns the row Save would build for entry without connecting to
+// ClickHouse. Checks that depend on the table's column types, such as integer
+// ranges or IPv6 addresses in an IPv4 column, are not covered.
+func Preview(cfg *config.Config, entry nginx.LogEntry) RowPreview {
+	p := RowPreview{Columns: make(map[string]any, len(cfg.ClickHouse.Columns))}
+	for col, field := range cfg.ClickHouse.Columns {
+		if strings.HasPrefix(field, "_") {
+			p.Columns[col] = resolveEnrichment(field, entry, &cfg.Settings.Enrichments)
+			continue
+		}
+
+		raw, err := entry.Field(field)
+		if err != nil {
+			p.Missing = append(p.Missing, field)
+			p.Columns[col] = nil
+			continue
+		}
+		value, err := nginx.ConvertField(field, raw)
+		if err != nil {
+			p.Invalid = append(p.Invalid, field)
+			value = raw
+		}
+		p.Columns[col] = value
+	}
+	slices.Sort(p.Missing)
+	slices.Sort(p.Invalid)
+	p.Missing = slices.Compact(p.Missing)
+	p.Invalid = slices.Compact(p.Invalid)
+	return p
+}
+
 // resolveEnrichment returns the value for a special "_" prefixed field name.
 // Supported fields:
 //   - _hostname: from EnrichmentConfig.Hostname

@@ -7,7 +7,7 @@ nginx-clickhouse is a Go microservice that tails NGINX access logs and batch-ins
 ## Architecture
 
 ```
-main.go                    → Entry point: tail, buffer, flush loop, graceful shutdown, /healthz
+main.go                    → Entry point: tail, buffer, flush loop, graceful shutdown, /healthz, -check, -parse (offline line preview)
 config/config.go           → YAML config + env var overrides (structured types)
 nginx/nginx.go             → Parses NGINX log lines using gonx (configurable log format)
 nginx/json.go              → Parses NGINX JSON access logs (log_format escape=json) and applies enrichments
