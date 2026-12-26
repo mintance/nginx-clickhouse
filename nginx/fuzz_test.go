@@ -22,6 +22,8 @@ func FuzzParseField(f *testing.F) {
 		{"http_user_agent", "Mozilla/5.0"},
 		{"unknown_field", "some_value"},
 		{"bytes_sent", ""},
+		{"upstream_response_time", "-"},
+		{"upstream_response_time", "0.001, 0.002"},
 		{"msec", "1541234567.890"},
 	}
 	for _, s := range seeds {
@@ -32,6 +34,13 @@ func FuzzParseField(f *testing.F) {
 		// ParseField must not panic on any input.
 		_ = ParseField(key, value)
 	})
+}
+
+func FuzzParseNumber(f *testing.F) {
+	for _, seed := range []struct{ field, value string }{{"status", "200"}, {"upstream_response_time", "0.001, 0.002"}, {"upstream_status", "502, 200"}, {"status", "-"}, {"status", "NaN"}} {
+		f.Add(seed.field, seed.value)
+	}
+	f.Fuzz(func(t *testing.T, field, value string) { _, _ = ParseNumber(field, value) })
 }
 
 func FuzzParseLogs(f *testing.F) {

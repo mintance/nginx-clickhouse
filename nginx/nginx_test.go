@@ -109,6 +109,8 @@ func TestParseFieldFloatTypes(t *testing.T) {
 		{"upstream_connect_time", "0.001", 0.001},
 		{"upstream_header_time", "0.045", 0.045},
 		{"upstream_response_time", "0.200", 0.200},
+		{"upstream_response_time", "0.001, 0.002", 0.003},
+		{"request_time", "0", 0},
 		{"msec", "12345.678", 12345.678},
 	}
 
@@ -124,6 +126,42 @@ func TestParseFieldFloatTypes(t *testing.T) {
 				t.Errorf("expected ~%f, got %f", tt.expected, floatResult)
 			}
 		})
+	}
+}
+
+func TestParseNumber(t *testing.T) {
+	tests := []struct {
+		field, value string
+		want         any
+		wantErr      bool
+	}{
+		{"status", " 42 ", int64(42), false}, {"request_time", "0.25", float64(.25), false},
+		{"status", "-", nil, false}, {"status", "  ", nil, false},
+		{"upstream_response_time", "0.010, -, 0.002", float64(.012), false},
+		{"upstream_status", "502, 200", int64(200), false},
+		{"upstream_status", "-, :", nil, false}, {"status", "NaN", nil, true},
+		{"status", "Inf", nil, true}, {"status", "bad", nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.field+"/"+tt.value, func(t *testing.T) {
+			got, err := ParseNumber(tt.field, tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error=%v, wantErr=%v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("got %#v (%T), want %#v (%T)", got, got, tt.want, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseFieldNoNumericValue(t *testing.T) {
+	for _, key := range []string{"status", "request_time", "upstream_response_time"} {
+		for _, value := range []string{"-", ""} {
+			if got := ParseField(key, value); got != nil {
+				t.Errorf("ParseField(%q, %q) = %#v, want nil", key, value, got)
+			}
+		}
 	}
 }
 

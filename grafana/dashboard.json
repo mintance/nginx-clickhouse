@@ -380,7 +380,7 @@
       "type": "barchart",
       "targets": [
         {
-          "rawSql": "SELECT RemoteAddr as ip, count(*) as cnt FROM ${database:String}.${table:String} WHERE TimeLocal >= toDateTime($__fromTime) AND TimeLocal <= toDateTime($__toTime) GROUP BY ip ORDER BY cnt DESC LIMIT 10",
+          "rawSql": "SELECT replaceOne(toString(RemoteAddr), '::ffff:', '') as ip, count(*) as cnt FROM ${database:String}.${table:String} WHERE TimeLocal >= toDateTime($__fromTime) AND TimeLocal <= toDateTime($__toTime) GROUP BY ip ORDER BY cnt DESC LIMIT 10",
           "refId": "A",
           "format": 1
         }
@@ -433,7 +433,7 @@
       "type": "table",
       "targets": [
         {
-          "rawSql": "SELECT TimeLocal, RemoteAddr, splitByChar(' ', Request)[1] as Method, splitByChar(' ', Request)[2] as URL, Status, BytesSent, RequestTime, HttpReferer, HttpUserAgent FROM ${database:String}.${table:String} WHERE TimeLocal >= toDateTime($__fromTime) AND TimeLocal <= toDateTime($__toTime) AND (Status >= 400 OR RequestTime > 1) ORDER BY TimeLocal DESC LIMIT 500",
+          "rawSql": "SELECT TimeLocal, replaceOne(toString(RemoteAddr), '::ffff:', '') as RemoteAddr, splitByChar(' ', Request)[1] as Method, splitByChar(' ', Request)[2] as URL, Status, BytesSent, RequestTime, HttpReferer, HttpUserAgent FROM ${database:String}.${table:String} WHERE TimeLocal >= toDateTime($__fromTime) AND TimeLocal <= toDateTime($__toTime) AND (Status >= 400 OR RequestTime > 1) ORDER BY TimeLocal DESC LIMIT 500",
           "refId": "A",
           "format": 1
         }

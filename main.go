@@ -187,8 +187,20 @@ func main() {
 		if filterChain != nil {
 			entries = filterChain.Apply(entries)
 		}
-		if err := client.Save(entries); err != nil {
+		rejected, err := client.Save(entries)
+		if rejected > 0 {
+			linesNotProcessed.Add(float64(rejected))
+		}
+		if err != nil {
 			logrus.WithError(err).Error("failed to save recovered lines")
+		} else {
+			saved := len(entries) - rejected
+			linesProcessed.Add(float64(saved))
+			fields := logrus.Fields{"entries": saved}
+			if rejected > 0 {
+				fields["rejected"] = rejected
+			}
+			logrus.WithFields(fields).Info("saved log entries")
 		}
 	}
 
@@ -404,9 +416,13 @@ func flush(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, c
 		return
 	}
 
-	if err := client.Save(entries); err != nil {
+	rejected, err := client.Save(entries)
+	if rejected > 0 {
+		linesNotProcessed.Add(float64(rejected))
+	}
+	if err != nil {
 		logrus.WithError(err).Error("can't save logs")
-		linesNotProcessed.Add(float64(len(entries)))
+		linesNotProcessed.Add(float64(len(entries) - rejected))
 		clickhouseUp.Set(0)
 		if cb != nil {
 			cb.RecordFailure()
@@ -421,8 +437,13 @@ func flush(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, c
 		}
 		bufferSize.Set(float64(buf.Len()))
 	} else {
-		logrus.WithField("entries", len(entries)).Info("saved log entries")
-		linesProcessed.Add(float64(len(entries)))
+		saved := len(entries) - rejected
+		fields := logrus.Fields{"entries": saved}
+		if rejected > 0 {
+			fields["rejected"] = rejected
+		}
+		logrus.WithFields(fields).Info("saved log entries")
+		linesProcessed.Add(float64(saved))
 		clickhouseUp.Set(1)
 		if cb != nil {
 			cb.RecordSuccess()
