@@ -1,11 +1,16 @@
 package clickhouse
 
 import (
+	"maps"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/column"
+
+	"github.com/mintance/nginx-clickhouse/config"
+	"github.com/mintance/nginx-clickhouse/nginx"
 )
 
 func TestConvertValue(t *testing.T) {
@@ -30,8 +35,6 @@ func TestConvertValue(t *testing.T) {
 		{"invalid number", "status", "UInt8", "abc", nil, true},
 		{"bool one", "_is_bot", "Bool", "1", true, false},
 		{"bool false", "x", "Bool", int64(0), false, false},
-		{"string number", "x", "String", float64(1.25), "1.25", false},
-		{"fixed string int", "x", "FixedString(4)", int64(7), "7", false},
 		{"pass through", "x", "IPv4", "127.0.0.1", "127.0.0.1", false},
 		{"nil date", "x", "Date", nil, nil, true},
 		{"nullable datetime nil", "time_local", "Nullable(DateTime)", nil, nil, false},
@@ -39,6 +42,8 @@ func TestConvertValue(t *testing.T) {
 		{"int64 overflow", "x", "Int64", float64(math.MaxInt64), nil, true},
 		{"negative uint64", "x", "UInt64", int64(-1), nil, true},
 		{"max uint32", "x", "UInt32", int64(math.MaxUint32), uint32(math.MaxUint32), false},
+		{"max uint64", "x", "UInt64", "18446744073709551615", uint64(math.MaxUint64), false},
+		{"uint64 overflow", "x", "UInt64", "18446744073709551616", nil, true},
 		{"min int8", "x", "Int8", int64(-128), int8(-128), false},
 		{"is_bot uint8", "_is_bot", "UInt8", "1", uint8(1), false},
 		{"last upstream status", "upstream_status", "UInt16", "502, 200", uint16(200), false},
@@ -54,6 +59,34 @@ func TestConvertValue(t *testing.T) {
 				t.Errorf("got %#v (%T), want %#v (%T)", got, got, tt.want, tt.want)
 			}
 		})
+	}
+}
+
+func TestConvertRowKeepsRawText(t *testing.T) {
+	entry := nginx.ParseJSONLogs([]string{
+		`{"upstream_response_time":"0.001, 0.002","upstream_connect_time":"-","status":"200","time_local":"03/Nov/2026:10:00:00 +0000"}`,
+	})[0]
+	columns := map[string]string{
+		"Text": "upstream_response_time", "Sum": "upstream_response_time", "Dash": "upstream_connect_time",
+		"Status": "status", "Time": "time_local", "Class": "_status_class", "Gone": "request_time",
+	}
+	types := map[string]string{
+		"Text": "String", "Sum": "Float64", "Dash": "LowCardinality(String)",
+		"Status": "FixedString(3)", "Time": "String", "Class": "String", "Gone": "String",
+	}
+	want := map[string]any{
+		"Text": "0.001, 0.002", "Sum": 0.003, "Dash": "-",
+		"Status": "200", "Time": "2026-11-03 10:00:00", "Class": "2xx", "Gone": nil,
+	}
+	keys := slices.Sorted(maps.Keys(columns))
+	row := buildRow(keys, columns, entry, &config.EnrichmentConfig{})
+	if col, err := convertRow(keys, columns, types, entry, row); err != nil {
+		t.Fatalf("convertRow: column %s: %v", col, err)
+	}
+	for i, col := range keys {
+		if row[i] != want[col] {
+			t.Errorf("%s: got %#v, want %#v", col, row[i], want[col])
+		}
 	}
 }
 

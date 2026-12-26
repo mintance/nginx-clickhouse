@@ -42,13 +42,6 @@ func convertValue(field string, value any, chType string) (any, error) {
 		case int64:
 			return v != 0, nil
 		}
-	case base == "String", strings.HasPrefix(base, "FixedString("):
-		switch v := value.(type) {
-		case int64:
-			return strconv.FormatInt(v, 10), nil
-		case float64:
-			return strconv.FormatFloat(v, 'f', -1, 64), nil
-		}
 	}
 	return value, nil
 }
@@ -68,6 +61,12 @@ func baseColumnType(chType string) (base string, nullable bool) {
 		}
 		return base, nullable
 	}
+}
+
+// isStringType reports whether chType stores text.
+func isStringType(chType string) bool {
+	base, _ := baseColumnType(chType)
+	return base == "String" || strings.HasPrefix(base, "FixedString(")
 }
 
 // toNumber returns value as an int64 or float64, or nil if it holds no value.
@@ -104,6 +103,13 @@ func convertFloat(field string, value any, chType string) (any, error) {
 // Fractions are truncated. Out-of-range values are an error because the driver
 // would silently wrap them.
 func convertInteger(field string, value any, chType string) (any, error) {
+	if s, ok := value.(string); ok && chType == "UInt64" {
+		// Values above math.MaxInt64 don't fit the int64 used below.
+		if u, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64); err == nil {
+			return u, nil
+		}
+	}
+
 	number, err := toNumber(field, value)
 	if err != nil || number == nil {
 		return nil, err

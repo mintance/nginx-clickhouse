@@ -298,7 +298,7 @@ TTL TimeLocal + INTERVAL 180 DAY                          -- adjust retention as
 SETTINGS ttl_only_drop_parts = 1;                         -- drop whole parts, not row-by-row
 ```
 
-Numeric values are converted to the destination column type before insertion. Missing numeric values and `-` become the column's zero value, or `NULL` for nullable columns. Multi-valued `upstream_*` fields ignore empty and `-` entries; `upstream_status` uses the last status and other upstream numeric fields are summed. Rows that cannot be stored are skipped, logged (up to five row details per save), and counted in `nginx_clickhouse_lines_not_processed_total`. Existing tables with an `IPv4` `RemoteAddr` column continue to accept IPv4 clients; IPv6 client rows are rejected until the column is changed:
+Numeric values are converted to the destination column type before insertion. Missing numeric values and `-` become the column's zero value, or `NULL` for nullable columns. Multi-valued `upstream_*` fields ignore empty and `-` entries; `upstream_status` uses the last status and other upstream numeric fields are summed. `String` columns store the text exactly as logged. Rows that cannot be stored are skipped, logged (up to five row details per save), and counted in `nginx_clickhouse_lines_not_processed_total`. Existing tables with an `IPv4` `RemoteAddr` column continue to accept IPv4 clients; IPv6 client rows are rejected until the column is changed:
 
 ```sql
 ALTER TABLE metrics.nginx MODIFY COLUMN RemoteAddr IPv6;
