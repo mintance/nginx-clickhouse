@@ -1,6 +1,6 @@
 module github.com/mintance/nginx-clickhouse
 
-go 1.26.10
+go 1.26.12
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.53.0
