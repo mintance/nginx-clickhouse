@@ -39,13 +39,13 @@ func convertValue(field string, value any, chType string) (any, error) {
 		switch v := value.(type) {
 		case string:
 			return strconv.ParseBool(v)
-		case int:
+		case int64:
 			return v != 0, nil
 		}
 	case base == "String", strings.HasPrefix(base, "FixedString("):
 		switch v := value.(type) {
-		case int:
-			return strconv.Itoa(v), nil
+		case int64:
+			return strconv.FormatInt(v, 10), nil
 		case float64:
 			return strconv.FormatFloat(v, 'f', -1, 64), nil
 		}
@@ -73,8 +73,6 @@ func baseColumnType(chType string) (base string, nullable bool) {
 // toNumber returns value as an int64 or float64, or nil if it holds no value.
 func toNumber(field string, value any) (any, error) {
 	switch v := value.(type) {
-	case int:
-		return int64(v), nil
 	case int64, float64:
 		return v, nil
 	case string:

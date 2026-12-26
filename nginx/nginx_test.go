@@ -74,7 +74,7 @@ func TestParseFieldIntTypes(t *testing.T) {
 	tests := []struct {
 		key      string
 		value    string
-		expected int
+		expected int64
 	}{
 		{"bytes_sent", "1024", 1024},
 		{"status", "200", 200},
@@ -88,9 +88,9 @@ func TestParseFieldIntTypes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.key, func(t *testing.T) {
 			result := ParseField(tt.key, tt.value)
-			intResult, ok := result.(int)
+			intResult, ok := result.(int64)
 			if !ok {
-				t.Fatalf("expected int, got %T", result)
+				t.Fatalf("expected int64, got %T", result)
 			}
 			if intResult != tt.expected {
 				t.Errorf("expected %d, got %d", tt.expected, intResult)

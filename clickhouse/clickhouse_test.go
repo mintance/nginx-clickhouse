@@ -91,7 +91,7 @@ func TestBuildRow(t *testing.T) {
 			if v == "192.168.1.1" {
 				foundAddr = true
 			}
-		case int:
+		case int64:
 			if v == 200 {
 				foundStatus = true
 			}

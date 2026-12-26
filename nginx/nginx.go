@@ -32,7 +32,7 @@ func NewParser(cfg *config.Config) (*Parser, error) {
 
 // ParseField converts a raw NGINX log field value to the appropriate Go type
 // based on the field name. Time fields are reformatted to the ClickHouse
-// DateTime layout, integer fields are converted to int, and float fields to
+// DateTime layout, integer fields are converted to int64, and float fields to
 // float64. Missing numeric values are returned as nil; invalid numeric values
 // are logged and returned as strings. Unknown fields are returned as strings.
 func ParseField(key, value string) any {
@@ -64,7 +64,7 @@ func ParseField(key, value string) any {
 			logrus.WithFields(logrus.Fields{"field": key, "value": value}).WithError(err).Error("cannot convert to int")
 			return value
 		}
-		return int(n)
+		return n
 
 	case "request_time", "upstream_connect_time", "upstream_header_time",
 		"upstream_response_time", "msec":
