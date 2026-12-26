@@ -34,8 +34,8 @@ go build -o nginx-clickhouse .
 make test
 
 # Integration tests (start ClickHouse first)
-docker run -d --name clickhouse-test -p 9000:9000 clickhouse/clickhouse-server:latest
-make test-integration
+docker run -d --name clickhouse-test -p 9000:9000 -e CLICKHOUSE_PASSWORD=test clickhouse/clickhouse-server:latest
+CLICKHOUSE_PASSWORD=test make test-integration
 
 # Clean up
 docker rm -f clickhouse-test
