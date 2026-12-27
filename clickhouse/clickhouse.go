@@ -179,8 +179,8 @@ func (c *Client) Save(entries []nginx.LogEntry) (rejected int, err error) {
 		validator := newRowValidator(batch.Columns())
 
 		for _, entry := range entries {
-			row := buildRow(columns, c.cfg.ClickHouse.Columns, entry, &c.cfg.Settings.Enrichments)
-			badColumn, rowErr := convertRow(columns, c.cfg.ClickHouse.Columns, columnTypes, entry, row)
+			values := buildRow(columns, c.cfg.ClickHouse.Columns, entry, &c.cfg.Settings.Enrichments)
+			row, badColumn, rowErr := convertRow(columns, c.cfg.ClickHouse.Columns, columnTypes, entry, values)
 			if rowErr == nil {
 				badColumn, rowErr = validator.validate(columns, row)
 			}
@@ -313,25 +313,25 @@ func (c *Client) resetConn() {
 	}
 }
 
-// convertRow adapts row in place to the destination column types. String
+// convertRow returns a copy of row adapted to the destination column types. String
 // columns get the text as logged, so numeric fields keep details such as the
 // individual times of a multi-valued upstream field. On failure it returns the
 // name of the offending column.
-func convertRow(keys []string, columns, columnTypes map[string]string, entry nginx.LogEntry, row []any) (string, error) {
+func convertRow(keys []string, columns, columnTypes map[string]string, entry nginx.LogEntry, row []any) (converted []any, badColumn string, err error) {
+	converted = make([]any, len(row))
 	for i, col := range keys {
-		field := columns[col]
+		field, value := columns[col], row[i]
 		if isStringType(columnTypes[col]) && !strings.HasPrefix(field, "_") && field != "time_local" {
 			if raw, err := entry.Field(field); err == nil {
-				row[i] = raw
+				value = raw
 			}
 		}
-		value, err := convertValue(field, row[i], columnTypes[col])
+		converted[i], err = convertValue(field, value, columnTypes[col])
 		if err != nil {
-			return col, err
+			return nil, col, err
 		}
-		row[i] = value
 	}
-	return "", nil
+	return converted, "", nil
 }
 
 // buildRow converts a single parsed log entry into a slice of values ordered

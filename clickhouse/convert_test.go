@@ -80,7 +80,8 @@ func TestConvertRowKeepsRawText(t *testing.T) {
 	}
 	keys := slices.Sorted(maps.Keys(columns))
 	row := buildRow(keys, columns, entry, &config.EnrichmentConfig{})
-	if col, err := convertRow(keys, columns, types, entry, row); err != nil {
+	row, col, err := convertRow(keys, columns, types, entry, row)
+	if err != nil {
 		t.Fatalf("convertRow: column %s: %v", col, err)
 	}
 	for i, col := range keys {
