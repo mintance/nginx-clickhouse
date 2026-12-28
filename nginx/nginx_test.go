@@ -2,6 +2,7 @@ package nginx
 
 import (
 	"testing"
+	"time"
 
 	"github.com/mintance/nginx-clickhouse/config"
 )
@@ -33,9 +34,24 @@ func TestNewParserInvalidLogType(t *testing.T) {
 
 func TestParseFieldTimeLocal(t *testing.T) {
 	result := ParseField("time_local", "04/Nov/2018:12:30:45 +0000")
-	expected := "2018-11-04 12:30:45"
-	if result != expected {
-		t.Errorf("expected %q, got %q", expected, result)
+	expected := time.Date(2018, time.November, 4, 12, 30, 45, 0, time.UTC)
+	got, ok := result.(time.Time)
+	if !ok || !got.Equal(expected) {
+		t.Errorf("expected %v, got %v", expected, result)
+	}
+}
+
+func TestConvertFieldTimeLocalKeepsOffset(t *testing.T) {
+	result, err := ConvertField("time_local", "04/Nov/2018:12:30:45 +0200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := result.(time.Time)
+	if !ok {
+		t.Fatalf("got %T, want time.Time", result)
+	}
+	if got.Format(time.RFC3339) != "2018-11-04T12:30:45+02:00" || got.UTC().Format(time.RFC3339) != "2018-11-04T10:30:45Z" {
+		t.Errorf("got %s (%s UTC)", got.Format(time.RFC3339), got.UTC().Format(time.RFC3339))
 	}
 }
 

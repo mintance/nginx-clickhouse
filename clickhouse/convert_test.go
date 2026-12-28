@@ -38,6 +38,8 @@ func TestConvertValue(t *testing.T) {
 		{"pass through", "x", "IPv4", "127.0.0.1", "127.0.0.1", false},
 		{"nil date", "x", "Date", nil, nil, true},
 		{"nullable datetime nil", "time_local", "Nullable(DateTime)", nil, nil, false},
+		{"time to string", "time_local", "String", time.Date(2018, time.November, 4, 12, 30, 45, 0, time.FixedZone("+0200", 2*60*60)), "2018-11-04 12:30:45", false},
+		{"time to datetime keeps instant", "time_local", "DateTime", time.Date(2018, time.November, 4, 12, 30, 45, 0, time.FixedZone("+0200", 2*60*60)), time.Date(2018, time.November, 4, 12, 30, 45, 0, time.FixedZone("+0200", 2*60*60)), false},
 		{"float32 overflow", "x", "Float32", 1e39, nil, true},
 		{"int64 overflow", "x", "Int64", float64(math.MaxInt64), nil, true},
 		{"negative uint64", "x", "UInt64", int64(-1), nil, true},
@@ -55,8 +57,16 @@ func TestConvertValue(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err=%v, wantErr=%v", err, tt.wantErr)
 			}
-			if err == nil && got != tt.want {
-				t.Errorf("got %#v (%T), want %#v (%T)", got, got, tt.want, tt.want)
+			if err == nil {
+				gotTime, isTime := got.(time.Time)
+				wantTime, wantIsTime := tt.want.(time.Time)
+				if isTime && wantIsTime {
+					if !gotTime.Equal(wantTime) {
+						t.Errorf("got %#v, want %#v", gotTime, wantTime)
+					}
+				} else if got != tt.want {
+					t.Errorf("got %#v (%T), want %#v (%T)", got, got, tt.want, tt.want)
+				}
 			}
 		})
 	}

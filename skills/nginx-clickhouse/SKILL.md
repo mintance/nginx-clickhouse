@@ -25,7 +25,7 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 ## Traps
 
 **Config**
-- Misspelled or wrongly indented keys are ignored without a warning.
+- Misspelled or wrongly indented keys are ignored. The tool logs a warning for each, and `-check` fails. Before v1.0.23 there was no warning.
 - Environment variables override the file: `CLICKHOUSE_*`, `LOG_PATH`, `NGINX_LOG_*`, `FILTER_RULES`.
 - `clickhouse.port` is the native port (9000, or 9440 with TLS), not HTTP 8123.
 - `nginx.log_format` must match the format that the site's `access_log` uses, character for character.
@@ -33,15 +33,17 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 - Map `$time_local` to a `DateTime` column. `$time_iso8601` values are rejected.
 
 **Time zones**
-- The offset in `$time_local` is ignored: `10:00:00 +0200` is read as 10:00 in the time zone nginx-clickhouse runs in, which is UTC in the Docker image. Run both in the same zone, preferably UTC, and compare a new row with its log line.
+- `$time_local` is stored as the exact moment, using the offset in the log. ClickHouse shows it in the time zone of the column or the server.
+- Before v1.0.23 the offset was ignored, and the time was read in the time zone nginx-clickhouse ran in (UTC in the Docker image). Rows stored by an older version can be shifted.
 
 **What the checks can't show**
 - `-parse` doesn't know the column types, so it can't show that an IPv6 address won't fit an `IPv4` column. For filter rules listed in `sampled`, it assumes that the rule applies; in real use the result is random.
 - `-check` compares column names, not types.
 
 **Imports and restarts**
-- `-once` and `-stdin` exit with 0 even when nothing was saved. Look for `can't save logs` and `rejected` in the output, and add up `entries` from the `saved log entries` messages.
-- They need port 2112, so they stop with `metrics server failed` if the service runs on the same host.
+- `-once` and `-stdin` end with an `import finished` message that counts saved, rejected, unparseable (`parse_errors`), filtered and unsaved lines. The exit code is 1 if lines are unsaved, the import stopped early, or no line was usable. A few rejected lines still give 0, so read the counts.
+- After a failed import, don't just run it again: if `saved` isn't 0, those rows are added twice. With a disk buffer, the next run saves the unsaved lines.
+- Before v1.0.23 the exit code was always 0, there was no summary, and an import stopped with `metrics server failed` if the service ran on the same host.
 - The service reads the file from the start each time it starts, which duplicates rows. `settings.seek_from_end: true` avoids that, but skips lines written while it was down.
 
 ## Rows are missing

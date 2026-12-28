@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -367,26 +368,107 @@ func TestIntegrationDiskBufferRecovery(t *testing.T) {
     type: disk
     disk_path: %s`, t.TempDir())
 
-	run := func(port, input string) {
-		t.Helper()
+	run := func(port, input string) error {
 		cmd := exec.Command(bin, "-stdin", "-config_path", writeTestConfigWith(t, "/dev/null", settings))
 		// The environment overrides the config file, and CI sets this variable.
 		cmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+port)
 		cmd.Stdin = strings.NewReader(input)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("run against port %s: %v", port, err)
-		}
+		return cmd.Run()
 	}
 
-	run("19999", testLogLines) // nothing listens here
+	// Nothing listens on this port. The second run finds the lines of the first
+	// one and must keep them too.
+	for _, input := range []string{testLogLines, ""} {
+		if err := run("19999", input); err == nil {
+			t.Error("exit status 0 although no line was saved")
+		}
+	}
 	if count := queryCount(t); count != 0 {
 		t.Fatalf("got %d rows while ClickHouse was unreachable, want 0", count)
 	}
-	run(chPort(), "")
+	if err := run(chPort(), ""); err != nil {
+		t.Errorf("run after recovery: %v", err)
+	}
 	if count := queryCount(t); count != 3 {
 		t.Errorf("got %d rows after recovery, want 3", count)
+	}
+}
+
+// TestIntegrationOnceNextToService checks that an import works while the
+// service uses the metrics port, and that stored times don't depend on the time
+// zone the import runs in.
+func TestIntegrationOnceNextToService(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	logFile := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(logFile, []byte(testLogLines), 0644); err != nil {
+		t.Fatal(err)
+	}
+	service, err := net.Listen("tcp", ":2112")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	cmd := exec.Command(bin, "-once", "-config_path", writeTestConfig(t, logFile))
+	cmd.Env = append(os.Environ(), "TZ=Asia/Tokyo")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+
+	c, err := clickhouse.Open(testConnOpts("test_e2e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var rows uint64
+	var first uint32
+	if err := c.QueryRow(context.Background(), "SELECT count(), toUnixTimestamp(min(TimeLocal)) FROM access_log").Scan(&rows, &first); err != nil {
+		t.Fatal(err)
+	}
+	// 10/Oct/2000:13:55:36 -0700
+	if want := uint32(971211336); rows != 3 || first != want {
+		t.Errorf("got %d rows starting at %d, want 3 starting at %d", rows, first, want)
+	}
+}
+
+// TestIntegrationOnceInterrupted stops an import before the end of its input.
+// A named pipe that stays open keeps the import waiting for more lines.
+func TestIntegrationOnceInterrupted(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	pipe := filepath.Join(t.TempDir(), "access.log")
+	if err := syscall.Mkfifo(pipe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Opened for reading too, so that opening doesn't wait for the import.
+	w, err := os.OpenFile(pipe, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.WriteString(testLogLines); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bin, "-once", "-config_path", writeTestConfig(t, pipe))
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	waitForCount(t, 3)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("got %v, want exit status 1", err)
 	}
 }
 
@@ -462,6 +544,7 @@ func TestIntegrationCheckReportsProblems(t *testing.T) {
 	}{
 		{"unknown column", "RemoteAddr: remote_addr", "NoSuchColumn: remote_addr", []string{"NoSuchColumn", "Filters: 1 rules compiled"}},
 		{"unknown table", "table: access_log", "table: no_such_table", []string{`table "test_e2e.no_such_table" not found`}},
+		{"misspelled key", "max_buffer_size:", "max_bufer_size:", []string{"✗ Config:", "max_bufer_size"}},
 		{"missing log file", "log_path: /dev/null", "log_path: /nonexistent/access.log", []string{"✗ Log file: /nonexistent/access.log"}},
 	}
 	for _, tt := range tests {

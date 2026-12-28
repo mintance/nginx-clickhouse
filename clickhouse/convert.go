@@ -9,6 +9,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/column"
 
+	"github.com/mintance/nginx-clickhouse/config"
 	"github.com/mintance/nginx-clickhouse/nginx"
 )
 
@@ -28,6 +29,12 @@ func convertValue(field string, value any, chType string) (any, error) {
 			return nil, fmt.Errorf("missing value for %s", base)
 		}
 		return nil, nil
+	}
+	if t, ok := value.(time.Time); ok {
+		if isStringType(chType) {
+			return t.Format(config.CHTimeLayout), nil
+		}
+		return t, nil
 	}
 
 	switch {

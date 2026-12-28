@@ -23,6 +23,9 @@ type Config struct {
 	Settings   SettingsConfig   `yaml:"settings"`
 	ClickHouse ClickHouseConfig `yaml:"clickhouse"`
 	Nginx      NginxConfig      `yaml:"nginx"`
+
+	// Problems lists unknown or repeated keys found in the YAML file.
+	Problems []string `yaml:"-"`
 }
 
 // RetryConfig holds retry behavior settings for ClickHouse writes.
@@ -127,6 +130,17 @@ func Read() *Config {
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		logrus.Fatal("config unmarshal error: ", err)
+	}
+
+	// Only warn about unknown keys: existing configs must keep working.
+	var strict Config
+	if err := yaml.UnmarshalStrict(data, &strict); err != nil {
+		if typeErr, ok := err.(*yaml.TypeError); ok {
+			cfg.Problems = typeErr.Errors
+			for _, problem := range cfg.Problems {
+				logrus.WithField("problem", problem).Warn("config key problem")
+			}
+		}
 	}
 
 	return &cfg

@@ -116,6 +116,33 @@ func TestScanLinesNoTrailingNewline(t *testing.T) {
 	}
 }
 
+func TestImportOK(t *testing.T) {
+	tests := []struct {
+		name     string
+		totals   lineTotals
+		buffered int
+		want     bool
+	}{
+		{"empty input", lineTotals{}, 0, true},
+		{"some rejected", lineTotals{saved: 2, rejected: 1}, 0, true},
+		{"some unparseable", lineTotals{saved: 2, parseErrors: 1}, 0, true},
+		{"all filtered", lineTotals{filtered: 3}, 0, true},
+		{"filtered and unparseable", lineTotals{filtered: 3, parseErrors: 1}, 0, true},
+		{"all rejected", lineTotals{rejected: 1}, 0, false},
+		{"all unparseable", lineTotals{parseErrors: 1}, 0, false},
+		{"lines left in the buffer", lineTotals{saved: 1}, 1, false},
+		{"lines dropped", lineTotals{saved: 1, dropped: 1}, 0, false},
+		{"input ended early", lineTotals{saved: 1, readErrors: 1}, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.totals.importOK(tt.buffered); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRunParse(t *testing.T) {
 	cfg := &configParser.Config{}
 	cfg.Nginx.LogType = "main"

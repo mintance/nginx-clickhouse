@@ -30,7 +30,7 @@ One row per request, written by nginx-clickhouse. The default table is `metrics.
    Give the corrected numbers as the answer, and say that they are estimates. If you can't find out about filters, say first that the numbers count stored rows only and may be too low.
 4. Check that the times make sense: `SELECT max(TimeLocal), now(), timezone() FROM metrics.nginx`. On a busy site the first two should be close. If they are hours apart, find out why before you answer, and tell the user:
    - **No new rows:** the import has stopped, or only old logs were imported. Don't present old traffic as recent.
-   - **Shifted times:** NGINX and nginx-clickhouse ran in different time zones. Confirm it by comparing one log line with its stored row. Then shift the bounds of both `TimeLocal` and `Date` by that offset, so that the answer still covers the period the user asked about.
+   - **Shifted times:** nginx-clickhouse before v1.0.23 ignored the time zone in the log. Confirm it by comparing one log line with its stored row. Then shift the bounds of both `TimeLocal` and `Date` by that offset, so that the answer still covers the period the user asked about.
 
 ## Columns
 

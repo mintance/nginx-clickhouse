@@ -18,6 +18,7 @@ retry/retry.go             → Exponential backoff with full jitter
 buffer/buffer.go           → Buffer interface + MemoryBuffer
 buffer/disk.go             → DiskBuffer: segment-file append, rotation, crash recovery replay
 circuitbreaker/circuitbreaker.go → Circuit breaker (closed/open/half-open states)
+skills/                    → Agent skills for users of the tool; update them when flags, config keys or behavior change
 ```
 
 Flow: startup replay (disk buffer) → tail log → buffer lines (memory or disk) → periodic flush (or buffer-full trigger) → parse → filter/sample → retry-wrapped batch insert → graceful shutdown on SIGTERM.
@@ -81,17 +82,17 @@ CI will reject PRs that fail any of these checks.
 - Naming: initialisms ALL_CAPS (`DB`), no `Get` prefix, short receiver names
 - Error handling: `logrus.Fatal` for startup, `logrus.WithError(err).Error()` for runtime, `fmt.Errorf("context: %w", err)` for wrapping
 - Logging: JSON formatter, `WithFields` for structured context
-- Concurrency: `sync.Mutex` in buffer, clickhouse client, circuit breaker
+- Concurrency: `sync.Mutex` in buffer, clickhouse client, circuit breaker; `flushMu` in main lets one flush run at a time and guards the line totals
 - Modern Go: `maps.Keys`, `slices.Collect`, `slices.Sort`, `any`, `errors.Is`, `math/rand/v2`
 
 ## Testing
 
 ```bash
-go test ./... -v -race              # 138 unit tests across 8 packages
+go test ./... -v -race              # 142 unit tests across 8 packages
 go test ./clickhouse/ -v -tags integration  # Integration tests (requires ClickHouse)
 ```
 
-Packages with tests: main (9 unit + 9 e2e), retry (7), buffer (10), circuitbreaker (5), clickhouse (26 unit + 16 integration), config (30), filter (26), nginx (25).
+Packages with tests: main (10 unit + 11 e2e), retry (7), buffer (10), circuitbreaker (5), clickhouse (26 unit + 16 integration), config (32), filter (26), nginx (26).
 
 ## CI/CD
 
