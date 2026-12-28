@@ -610,30 +610,28 @@ func TestIntegrationCheckBadDB(t *testing.T) {
 	}
 }
 
+// Enrichment columns are part of every insert, so -check must fail when the
+// table doesn't have them.
 func TestIntegrationCheckWithEnrichments(t *testing.T) {
 	setupTestDB(t)
 	defer teardownTestDB(t)
+	setupTestDBEnriched(t)
 
-	cfg := testConfig()
-	// Add enrichment columns that don't exist in the table
-	cfg.ClickHouse.Columns["Hostname"] = "_hostname"
-	cfg.ClickHouse.Columns["StatusClass"] = "_status_class"
-
-	client := NewClient(cfg)
-	defer client.Close()
-
-	results := client.Check()
-
-	for _, r := range results {
-		if !r.OK {
-			t.Errorf("check %q failed: %s", r.Name, r.Message)
-		}
+	check := func(cfg *config.Config) CheckResult {
+		client := NewClient(cfg)
+		defer client.Close()
+		results := client.Check()
+		return results[len(results)-1]
 	}
 
-	// Columns check should pass — enrichment columns are skipped
-	colResult := results[len(results)-1]
-	if !colResult.OK {
-		t.Errorf("expected columns check to pass with enrichment columns, got: %s", colResult.Message)
+	if r := check(testEnrichedConfig()); r.Name != "Columns" || !r.OK {
+		t.Errorf("table with enrichment columns: got %+v, want Columns to pass", r)
+	}
+
+	cfg := testConfig()
+	cfg.ClickHouse.Columns["Hostname"] = "_hostname"
+	if r := check(cfg); r.OK || !strings.Contains(r.Message, "Hostname") {
+		t.Errorf("table without Hostname: got %+v, want a failure naming it", r)
 	}
 }
 
