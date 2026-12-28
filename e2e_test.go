@@ -390,6 +390,98 @@ func TestIntegrationDiskBufferRecovery(t *testing.T) {
 	}
 }
 
+// replaceInFile swaps old for new in a config written by writeTestConfig.
+func replaceInFile(t *testing.T, path, old, new string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), old) {
+		t.Fatalf("%q not found in %s", old, path)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(string(data), old, new, 1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIntegrationJSONAsyncInsert loads a JSON log through ClickHouse async
+// inserts, with an enrichment that is resolved at startup.
+func TestIntegrationJSONAsyncInsert(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	logFile := filepath.Join(t.TempDir(), "access.json")
+	logs := `{"remote_addr":"192.0.2.1","time_local":"10/Oct/2026:13:55:36 +0000","request":"GET / HTTP/1.1","status":"200","bytes_sent":"10"}
+not json
+{"remote_addr":"192.0.2.2","time_local":"10/Oct/2026:13:55:37 +0000","request":"GET /x HTTP/1.1","status":"404","bytes_sent":"-"}
+`
+	if err := os.WriteFile(logFile, []byte(logs), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeTestConfigWith(t, logFile, "  enrichments:\n    hostname: auto")
+	replaceInFile(t, cfgPath, "nginx:\n", "  use_server_side_batching: true\nnginx:\n  log_format_type: json\n")
+	replaceInFile(t, cfgPath, "RemoteUser: remote_user", "RemoteUser: _hostname")
+
+	cmd := exec.Command(bin, "-once", "-config_path", cfgPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := clickhouse.Open(testConnOpts("test_e2e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows, onHost, bytesSent uint64
+	if err := c.QueryRow(context.Background(), "SELECT count(), countIf(RemoteUser = ?), toUInt64(sum(BytesSent)) FROM access_log", host).Scan(&rows, &onHost, &bytesSent); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 2 || onHost != 2 || bytesSent != 10 {
+		t.Errorf("got %d rows, %d with this hostname, %d bytes; want 2, 2, 10", rows, onHost, bytesSent)
+	}
+}
+
+// TestIntegrationCheckReportsProblems checks that -check names what is wrong
+// and exits with an error.
+func TestIntegrationCheckReportsProblems(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+	bin := buildBinary(t)
+
+	tests := []struct {
+		name, old, new string
+		want           []string
+	}{
+		{"unknown column", "RemoteAddr: remote_addr", "NoSuchColumn: remote_addr", []string{"NoSuchColumn", "Filters: 1 rules compiled"}},
+		{"unknown table", "table: access_log", "table: no_such_table", []string{`table "test_e2e.no_such_table" not found`}},
+		{"missing log file", "log_path: /dev/null", "log_path: /nonexistent/access.log", []string{"✗ Log file: /nonexistent/access.log"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfgPath := writeTestConfigWith(t, "/dev/null", "  filters:\n    - expr: 'status == 200'\n      action: drop")
+			replaceInFile(t, cfgPath, tt.old, tt.new)
+
+			out, err := exec.Command(bin, "-check", "-config_path", cfgPath).Output()
+			if err == nil {
+				t.Error("-check succeeded, want an error")
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("output does not contain %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
 func waitForCount(t *testing.T, want uint64) {
 	t.Helper()
 	var got uint64
