@@ -267,3 +267,11 @@ func TestParseLineJSON(t *testing.T) {
 		t.Errorf("expected nil entry on error, got %#v", entry)
 	}
 }
+
+func TestParseJSONLineRejectsNonObjects(t *testing.T) {
+	for _, line := range []string{"null", "[]", `"text"`, "1", ""} {
+		if entry, err := ParseJSONLine(line); err == nil {
+			t.Errorf("%q: got entry %v, want an error", line, entry.Fields())
+		}
+	}
+}

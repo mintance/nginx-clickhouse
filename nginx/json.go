@@ -4,6 +4,7 @@ package nginx
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -55,6 +56,9 @@ func ParseJSONLine(line string) (*JSONEntry, error) {
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(line), &raw); err != nil {
 		return nil, fmt.Errorf("parse JSON log line: %w", err)
+	}
+	if raw == nil { // Unmarshal accepts null
+		return nil, errors.New("parse JSON log line: not an object")
 	}
 
 	fields := make(map[string]string, len(raw))
