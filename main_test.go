@@ -7,8 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/mintance/nginx-clickhouse/buffer"
 	configParser "github.com/mintance/nginx-clickhouse/config"
 	"github.com/mintance/nginx-clickhouse/filter"
 	"github.com/mintance/nginx-clickhouse/nginx"
@@ -140,6 +144,35 @@ func TestImportOK(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// slowBuffer records whether two flushes ever drain it at the same time.
+type slowBuffer struct {
+	buffer.Buffer
+	active, overlaps atomic.Int32
+}
+
+func (b *slowBuffer) ReadAll() ([]string, error) {
+	if b.active.Add(1) > 1 {
+		b.overlaps.Add(1)
+	}
+	time.Sleep(20 * time.Millisecond)
+	b.active.Add(-1)
+	return nil, nil
+}
+
+// A flush at shutdown must wait for one that is already running, which holds
+// lines that are no longer in the buffer.
+func TestFlushRunsOneAtATime(t *testing.T) {
+	buf := &slowBuffer{}
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() { flush(buf, nil, nil, nil, nil) })
+	}
+	wg.Wait()
+	if n := buf.overlaps.Load(); n > 0 {
+		t.Errorf("%d flushes ran while another was running", n)
 	}
 }
 

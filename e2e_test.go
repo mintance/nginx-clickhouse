@@ -472,6 +472,43 @@ func TestIntegrationOnceInterrupted(t *testing.T) {
 	}
 }
 
+// TestIntegrationImportLosesLines covers imports that save some lines but can't
+// keep the others.
+func TestIntegrationImportLosesLines(t *testing.T) {
+	bin := buildBinary(t)
+	firstLine, _, _ := strings.Cut(testLogLines, "\n")
+	tests := []struct {
+		name, input, buffer, unsaved string
+	}{
+		// The limit has room for the first line only.
+		{"disk buffer full", testLogLines, "    max_disk_bytes: 150", `"unsaved":2`},
+		// Lines over 1 MB end the input.
+		{"line too long", firstLine + "\n" + strings.Repeat("x", 1<<20+1) + "\n" + testLogLines, "", `"unsaved":0`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupTestDB(t)
+			defer teardownTestDB(t)
+
+			settings := fmt.Sprintf("  buffer:\n    type: disk\n    disk_path: %s\n%s", t.TempDir(), tt.buffer)
+			cmd := exec.Command(bin, "-stdin", "-config_path", writeTestConfigWith(t, "/dev/null", settings))
+			cmd.Stdin = strings.NewReader(tt.input)
+			out, err := cmd.CombinedOutput()
+			if cmd.ProcessState.ExitCode() != 1 {
+				t.Errorf("got %v, want exit status 1", err)
+			}
+			for _, want := range []string{"import finished", `"saved":1`, tt.unsaved} {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("output does not contain %q:\n%s", want, out)
+				}
+			}
+			if count := queryCount(t); count != 1 {
+				t.Errorf("got %d rows, want 1", count)
+			}
+		})
+	}
+}
+
 // replaceInFile swaps old for new in a config written by writeTestConfig.
 func replaceInFile(t *testing.T, path, old, new string) {
 	t.Helper()
