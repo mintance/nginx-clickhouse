@@ -270,7 +270,7 @@ Create a table matching your column mapping. This schema uses compression codecs
 CREATE TABLE metrics.nginx (
     TimeLocal     DateTime    CODEC(Delta(4), ZSTD(1)),  -- delta on sequential timestamps
     Date          Date        DEFAULT toDate(TimeLocal),
-    RemoteAddr    IPv4,                                   -- 4 bytes; use IPv6 for mixed traffic
+    RemoteAddr    IPv6,                                   -- IPv4 is stored as ::ffff:a.b.c.d (use IPv4 if you have no IPv6 clients)
     RemoteUser    String      CODEC(ZSTD(1)),
     Request       String      CODEC(ZSTD(1)),
     Status        UInt16,
@@ -297,6 +297,8 @@ ORDER BY (Status, TimeLocal)
 TTL TimeLocal + INTERVAL 180 DAY                          -- adjust retention as needed
 SETTINGS ttl_only_drop_parts = 1;                         -- drop whole parts, not row-by-row
 ```
+
+Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
 
 ## Prometheus Metrics
 
@@ -447,14 +449,14 @@ Map enrichment fields to ClickHouse columns using the `_` prefix in the column m
 | `_url_extension` | File extension from the request URL (e.g., `GET /app.js?v=1` → `js`) |
 | `_is_bot` | `1` if the user agent is a bot/crawler, `0` otherwise |
 | `_bot_name` | Bot identifier (e.g., `Googlebot`, `GPTBot`), empty if not a bot |
-| `_bot_class` | Bot category: `search`, `social`, `ai`, `seo-tool`, `monitor`, `scraper` |
+| `_bot_class` | Bot category: `search`, `social`, `ai`, `seo-tool`, `monitor`, `scraper`, `other` |
 | `_browser` | Browser name (e.g., `Chrome`, `Firefox`, `Safari`) |
 | `_browser_version` | Browser major version (e.g., `120`) |
 | `_os` | Operating system (e.g., `Windows`, `Linux`, `macOS`) |
 | `_device_type` | Device class: `desktop`, `mobile`, `tablet`, `smarttv`, `console`, `unknown` |
 | `_extra.<key>` | Arbitrary key-value pairs from the `enrichments.extra` map |
 
-User-agent enrichments (`_is_bot`, `_bot_name`, `_bot_class`, `_browser`, `_browser_version`, `_os`, `_device_type`) are powered by [go-ua-parser](https://github.com/motiv8-team/go-ua-parser), which provides 313+ named bot signatures with heuristic fallback detection. Results are cached via sharded LRU for high throughput.
+User-agent enrichments (`_is_bot`, `_bot_name`, `_bot_class`, `_browser`, `_browser_version`, `_os`, `_device_type`) are powered by [go-ua-parser](https://github.com/motiv8-team/go-ua-parser), which provides 1,150+ named bot signatures with heuristic fallback detection. Results are cached via sharded LRU for high throughput.
 
 ## Filtering & Sampling
 

@@ -93,12 +93,9 @@ jobs:
           - 8123:8123
         env:
           CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
-          CLICKHOUSE_PASSWORD: ""
-        options: >-
-          --health-cmd "clickhouse-client --query 'SELECT 1'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+          # Without a password the server only accepts connections from inside
+          # the container.
+          CLICKHOUSE_PASSWORD: test
     steps:
       - uses: actions/checkout@v4
 
@@ -106,14 +103,20 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The image has no shell, so a Docker health check can't run in it.
+      - name: Wait for ClickHouse
+        run: timeout 60 bash -c 'until curl -sf http://localhost:8123/ping; do sleep 1; done'
+
       - name: Integration tests
         run: make test-integration
         env:
           CLICKHOUSE_HOST: localhost
           CLICKHOUSE_PORT: "9000"
+          CLICKHOUSE_PASSWORD: test
 
       - name: E2E tests
         run: make test-e2e
         env:
           CLICKHOUSE_HOST: localhost
           CLICKHOUSE_PORT: "9000"
+          CLICKHOUSE_PASSWORD: test

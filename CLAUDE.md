@@ -13,6 +13,7 @@ nginx/nginx.go             → Parses NGINX log lines using gonx (configurable l
 nginx/json.go              → Parses NGINX JSON access logs (log_format escape=json) and applies enrichments
 filter/filter.go           → Expression-based filtering and sampling (expr-lang/expr)
 clickhouse/clickhouse.go   → Client struct: connection mgmt, retry-wrapped Save, health check, async inserts, derived enrichments (referrer domain, URL extension, UA parsing via go-ua-parser)
+clickhouse/convert.go      → Destination-type conversion and scratch-column row validation before appending to a ClickHouse batch
 retry/retry.go             → Exponential backoff with full jitter
 buffer/buffer.go           → Buffer interface + MemoryBuffer
 buffer/disk.go             → DiskBuffer: segment-file append, rotation, crash recovery replay
@@ -84,11 +85,11 @@ CI will reject PRs that fail any of these checks.
 ## Testing
 
 ```bash
-go test ./... -v -race              # 118 unit tests across 8 packages
+go test ./... -v -race              # 124 unit tests across 8 packages
 go test ./clickhouse/ -v -tags integration  # Integration tests (requires ClickHouse)
 ```
 
-Packages with tests: main (5), retry (7), buffer (10), circuitbreaker (5), clickhouse (21 unit + 12 integration), config (30), filter (22), nginx (18).
+Packages with tests: main (5), retry (7), buffer (10), circuitbreaker (5), clickhouse (24 unit + 16 integration), config (30), filter (22), nginx (21).
 
 ## CI/CD
 

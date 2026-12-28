@@ -50,7 +50,7 @@ var (
 )
 
 // uaParser is the shared, cached user-agent parser instance, initialized
-// lazily on first use. This avoids allocating memory for the 313+ bot
+// lazily on first use. This avoids allocating memory for the bot
 // signatures when no UA enrichment fields are configured.
 var (
 	uaParser      *uax.ShardedCache
@@ -96,6 +96,10 @@ func updateUACacheMetrics() {
 	uaLastStatsMu.Unlock()
 }
 
+// maxRejectedRowLogs caps how many rejected rows are logged individually per
+// Save, so a misconfigured column cannot flood the log.
+const maxRejectedRowLogs = 5
+
 // Client manages the ClickHouse connection with automatic reconnection
 // and retry logic.
 type Client struct {
@@ -110,12 +114,12 @@ func NewClient(cfg *config.Config) *Client {
 	return &Client{cfg: cfg}
 }
 
-// Save batch-inserts the parsed log entries into ClickHouse. It retries
-// transient failures using exponential backoff based on the retry
-// configuration in cfg.
-func (c *Client) Save(entries []nginx.LogEntry) error {
+// Save batch-inserts valid parsed log entries into ClickHouse. Rows that fail
+// type conversion or validation are skipped and counted as rejected. Transient
+// insert failures are retried using the retry configuration in cfg.
+func (c *Client) Save(entries []nginx.LogEntry) (rejected int, err error) {
 	if len(entries) == 0 || len(c.cfg.ClickHouse.Columns) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	maxRetries := c.cfg.Settings.Retry.MaxRetries
@@ -131,7 +135,7 @@ func (c *Client) Save(entries []nginx.LogEntry) error {
 		maxDelay = 30 * time.Second
 	}
 
-	return retry.Do(maxRetries, initial, maxDelay, func() error {
+	err = retry.Do(maxRetries, initial, maxDelay, func() error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
@@ -166,12 +170,44 @@ func (c *Client) Save(entries []nginx.LogEntry) error {
 			c.resetConn()
 			return fmt.Errorf("prepare batch: %w", err)
 		}
+		defer batch.Close()
+		attemptRejected := 0
+		columnTypes := make(map[string]string, len(batch.Columns()))
+		for _, col := range batch.Columns() {
+			columnTypes[col.Name()] = string(col.Type())
+		}
+		validator := newRowValidator(batch.Columns())
 
 		for _, entry := range entries {
-			row := buildRow(columns, c.cfg.ClickHouse.Columns, entry, &c.cfg.Settings.Enrichments)
-			if err := batch.Append(row...); err != nil {
-				logrus.WithError(err).Error("append row")
+			values := buildRow(columns, c.cfg.ClickHouse.Columns, entry, &c.cfg.Settings.Enrichments)
+			row, badColumn, rowErr := convertRow(columns, c.cfg.ClickHouse.Columns, columnTypes, entry, values)
+			if rowErr == nil {
+				badColumn, rowErr = validator.validate(columns, row)
 			}
+			if rowErr != nil {
+				attemptRejected++
+				if attemptRejected <= maxRejectedRowLogs {
+					logrus.WithFields(logrus.Fields{"column": badColumn, "table": table}).WithError(rowErr).Error("rejecting row")
+				}
+				continue
+			}
+			if err := batch.Append(row...); err != nil {
+				_ = batch.Close()
+				c.resetConn()
+				return fmt.Errorf("append validated row: %w", err)
+			}
+		}
+		rejected = attemptRejected
+		if attemptRejected > 0 {
+			logrus.WithFields(logrus.Fields{"rejected": attemptRejected, "table": table}).Error("rows rejected during save")
+		}
+		if batch.Rows() == 0 {
+			if err := batch.Abort(); err != nil {
+				c.resetConn()
+				return fmt.Errorf("abort empty batch: %w", err)
+			}
+			updateUACacheMetrics()
+			return nil
 		}
 
 		if err := batch.Send(); err != nil {
@@ -181,6 +217,7 @@ func (c *Client) Save(entries []nginx.LogEntry) error {
 		updateUACacheMetrics()
 		return nil
 	})
+	return rejected, err
 }
 
 // Healthy reports whether the client can reach ClickHouse. It returns false
@@ -276,9 +313,31 @@ func (c *Client) resetConn() {
 	}
 }
 
+// convertRow returns a copy of row adapted to the destination column types. String
+// columns get the text as logged, so numeric fields keep details such as the
+// individual times of a multi-valued upstream field. On failure it returns the
+// name of the offending column.
+func convertRow(keys []string, columns, columnTypes map[string]string, entry nginx.LogEntry, row []any) (converted []any, badColumn string, err error) {
+	converted = make([]any, len(row))
+	for i, col := range keys {
+		field, value := columns[col], row[i]
+		if isStringType(columnTypes[col]) && !strings.HasPrefix(field, "_") && field != "time_local" {
+			if raw, err := entry.Field(field); err == nil {
+				value = raw
+			}
+		}
+		converted[i], err = convertValue(field, value, columnTypes[col])
+		if err != nil {
+			return nil, col, err
+		}
+	}
+	return converted, "", nil
+}
+
 // buildRow converts a single parsed log entry into a slice of values ordered
 // by the given column keys. Fields prefixed with "_" are resolved from
-// enrichment configuration rather than from the log entry.
+// enrichment configuration rather than from the log entry. Fields missing from
+// the entry are nil.
 func buildRow(keys []string, columns map[string]string, entry nginx.LogEntry, enrichments *config.EnrichmentConfig) []any {
 	row := make([]any, 0, len(keys))
 	for _, col := range keys {
@@ -292,7 +351,7 @@ func buildRow(keys []string, columns map[string]string, entry nginx.LogEntry, en
 		value, err := entry.Field(field)
 		if err != nil {
 			logrus.WithField("field", field).WithError(err).Error("read field")
-			row = append(row, "")
+			row = append(row, nil)
 			continue
 		}
 		row = append(row, nginx.ParseField(field, value))

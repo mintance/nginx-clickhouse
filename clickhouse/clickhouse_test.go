@@ -25,7 +25,7 @@ func TestSaveEmptyLogs(t *testing.T) {
 	cfg.ClickHouse.Columns = map[string]string{"RemoteAddr": "remote_addr"}
 	client := NewClient(cfg)
 
-	err := client.Save(nil)
+	_, err := client.Save(nil)
 	if err != nil {
 		t.Errorf("Save with nil logs should return nil, got %v", err)
 	}
@@ -39,7 +39,7 @@ func TestSaveEmptyColumns(t *testing.T) {
 	parser := gonx.NewParser(`$remote_addr`)
 	entry, _ := parser.ParseString(`192.168.1.1`)
 
-	err := client.Save([]nginx.LogEntry{entry})
+	_, err := client.Save([]nginx.LogEntry{entry})
 	if err != nil {
 		t.Errorf("Save with empty columns should return nil, got %v", err)
 	}
@@ -91,7 +91,7 @@ func TestBuildRow(t *testing.T) {
 			if v == "192.168.1.1" {
 				foundAddr = true
 			}
-		case int:
+		case int64:
 			if v == 200 {
 				foundStatus = true
 			}
@@ -120,6 +120,9 @@ func TestBuildRowMissingField(t *testing.T) {
 
 	if len(row) != 2 {
 		t.Fatalf("expected 2 fields (with fallback), got %d", len(row))
+	}
+	if row[1] != nil {
+		t.Errorf("missing field should be nil, got %#v", row[1])
 	}
 }
 
