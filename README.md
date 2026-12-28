@@ -650,12 +650,6 @@ Output (one line per log entry, formatted here for readability):
 
 Exits with code 1 if any line failed to parse, had missing or invalid fields, or made a filter expression fail, so it can also gate config changes in CI. Pipe through `jq` to dig in, e.g. `... -parse | jq 'select(.filter.kept == false)'`.
 
-## Querying with AI Assistants
-
-nginx-clickhouse only writes. To let Claude or another MCP-capable assistant answer questions about your traffic, connect it to ClickHouse with the official [ClickHouse MCP server](https://github.com/ClickHouse/mcp-clickhouse) using a read-only user. The MCP server uses ClickHouse's HTTP port (`8123`/`8443`), not the native `9000` used for ingestion.
-
-See **[docs/querying-with-ai.md](docs/querying-with-ai.md)** for the read-only user setup, Claude Code / Claude Desktop config, a schema notes block to paste into your assistant's instructions, and example queries (error rates, p95 latency by endpoint, bot and AI-crawler traffic, referrers).
-
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code style, and pull request guidelines.
