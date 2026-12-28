@@ -650,6 +650,11 @@ Output (one line per log entry, formatted here for readability):
 
 Exits with code 1 if any line failed to parse, had missing or invalid fields, or made a filter expression fail, so it can also gate config changes in CI. Pipe through `jq` to dig in, e.g. `... -parse | jq 'select(.filter.kept == false)'`.
 
+## Working with AI Agents
+
+- **[Agent skills](skills/README.md)** teach Claude Code, Codex, Cursor and other agents to configure and troubleshoot nginx-clickhouse, and to query the logs. Install them with `npx skills add mintance/nginx-clickhouse`.
+- **[Querying with an AI assistant](docs/querying-with-ai.md)** explains how to connect an assistant to ClickHouse through the official [ClickHouse MCP server](https://github.com/ClickHouse/mcp-clickhouse) with a read-only user.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, code style, and pull request guidelines.
