@@ -270,7 +270,7 @@ Create a table matching your column mapping. This schema uses compression codecs
 CREATE TABLE metrics.nginx (
     TimeLocal     DateTime    CODEC(Delta(4), ZSTD(1)),  -- delta on sequential timestamps
     Date          Date        DEFAULT toDate(TimeLocal),
-    RemoteAddr    IPv6,                                   -- stores IPv4 too as ::ffff:a.b.c.d
+    RemoteAddr    IPv6,                                   -- IPv4 is stored as ::ffff:a.b.c.d (use IPv4 if you have no IPv6 clients)
     RemoteUser    String      CODEC(ZSTD(1)),
     Request       String      CODEC(ZSTD(1)),
     Status        UInt16,
