@@ -62,12 +62,12 @@ func buildBinary(t *testing.T) string {
 // writeTestConfig writes a config YAML pointing at the test ClickHouse and returns the path.
 func writeTestConfig(t *testing.T, logPath string) string {
 	t.Helper()
-	return writeTestConfigWith(t, logPath, chPort(), "")
+	return writeTestConfigWith(t, logPath, "")
 }
 
-// writeTestConfigWith is like writeTestConfig, with a custom ClickHouse port
-// and extra YAML lines for the settings section.
-func writeTestConfigWith(t *testing.T, logPath, port, settings string) string {
+// writeTestConfigWith is like writeTestConfig, with extra YAML lines for the
+// settings section.
+func writeTestConfigWith(t *testing.T, logPath, settings string) string {
 	t.Helper()
 	cfg := fmt.Sprintf(`settings:
   interval: 1
@@ -98,7 +98,7 @@ nginx:
 		logPath,
 		settings,
 		chHost(),
-		port,
+		chPort(),
 		envOrDefault("CLICKHOUSE_USER", "default"),
 		envOrDefault("CLICKHOUSE_PASSWORD", ""),
 	)
@@ -293,7 +293,7 @@ func TestIntegrationTail(t *testing.T) {
 	if err := os.WriteFile(logFile, []byte(testLogLines), 0644); err != nil {
 		t.Fatal(err)
 	}
-	cfgPath := writeTestConfigWith(t, logFile, chPort(), `  filters:
+	cfgPath := writeTestConfigWith(t, logFile, `  filters:
     - expr: 'status == 301'
       action: drop
   circuit_breaker:
@@ -369,7 +369,9 @@ func TestIntegrationDiskBufferRecovery(t *testing.T) {
 
 	run := func(port, input string) {
 		t.Helper()
-		cmd := exec.Command(bin, "-stdin", "-config_path", writeTestConfigWith(t, "/dev/null", port, settings))
+		cmd := exec.Command(bin, "-stdin", "-config_path", writeTestConfigWith(t, "/dev/null", settings))
+		// The environment overrides the config file, and CI sets this variable.
+		cmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+port)
 		cmd.Stdin = strings.NewReader(input)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
