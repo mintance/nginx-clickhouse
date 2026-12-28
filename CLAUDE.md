@@ -29,6 +29,8 @@ make build                # Static Linux binary (CGO_ENABLED=0)
 make docker               # Docker image (multi-stage, scratch-based)
 make test                 # Unit tests with race detector
 make test-integration     # Integration tests (requires ClickHouse on :9000)
+make test-e2e             # End-to-end tests with the built binary (requires ClickHouse)
+make coverage             # Combined coverage of all three suites (requires ClickHouse)
 make lint                 # gofmt + go vet
 go run main.go            # Run locally (reads config/config.yml by default)
 ```
@@ -85,13 +87,13 @@ CI will reject PRs that fail any of these checks.
 ## Testing
 
 ```bash
-go test ./... -v -race              # 124 unit tests across 8 packages
+go test ./... -v -race              # 125 unit tests across 8 packages
 go test ./clickhouse/ -v -tags integration  # Integration tests (requires ClickHouse)
 ```
 
-Packages with tests: main (5), retry (7), buffer (10), circuitbreaker (5), clickhouse (24 unit + 16 integration), config (30), filter (22), nginx (21).
+Packages with tests: main (5 unit + 8 e2e), retry (7), buffer (10), circuitbreaker (5), clickhouse (25 unit + 16 integration), config (30), filter (22), nginx (21).
 
 ## CI/CD
 
-- `.github/workflows/test.yml` — lint (gofmt + vet), unit tests, integration tests with ClickHouse service container. Runs on PRs to master.
+- `.github/workflows/test.yml` — lint (gofmt + vet), unit tests, integration tests with ClickHouse service container, combined coverage upload to Codecov. Runs on PRs and pushes to master.
 - `.github/workflows/release.yml` — auto version bump, GitHub release with binary, multi-arch Docker push to Docker Hub + GitHub Container Registry. Runs on PR merge to master.

@@ -3,6 +3,8 @@ name: Test
 on:
   pull_request:
     branches: [master]
+  push:
+    branches: [master] # keeps the coverage badge current
 
 # Least-privilege default: every job here only checks out code and runs
 # tests/tools, so read access to repo contents is all that is required.
@@ -85,6 +87,9 @@ jobs:
 
   integration-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets Codecov verify uploads without a stored token
     services:
       clickhouse:
         image: clickhouse/clickhouse-server:latest
@@ -120,3 +125,17 @@ jobs:
           CLICKHOUSE_HOST: localhost
           CLICKHOUSE_PORT: "9000"
           CLICKHOUSE_PASSWORD: test
+
+      - name: Coverage
+        run: make coverage
+        env:
+          CLICKHOUSE_HOST: localhost
+          CLICKHOUSE_PORT: "9000"
+          CLICKHOUSE_PASSWORD: test
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v5
+        with:
+          files: ./coverage.out
+          use_oidc: true
+        continue-on-error: true

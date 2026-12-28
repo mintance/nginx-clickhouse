@@ -6,11 +6,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 )
@@ -40,7 +45,13 @@ func testConnOpts(database string) *clickhouse.Options {
 func buildBinary(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "nginx-clickhouse")
-	cmd := exec.Command("go", "build", "-o", bin, ".")
+	args := []string{"build", "-o", bin}
+	// With E2E_COVER_DIR set, the binary records which code each test ran.
+	if dir := os.Getenv("E2E_COVER_DIR"); dir != "" {
+		args = append(args, "-cover", "-coverpkg=./...")
+		t.Setenv("GOCOVERDIR", dir)
+	}
+	cmd := exec.Command("go", append(args, ".")...)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("build binary: %v", err)
@@ -51,10 +62,18 @@ func buildBinary(t *testing.T) string {
 // writeTestConfig writes a config YAML pointing at the test ClickHouse and returns the path.
 func writeTestConfig(t *testing.T, logPath string) string {
 	t.Helper()
+	return writeTestConfigWith(t, logPath, "")
+}
+
+// writeTestConfigWith is like writeTestConfig, with extra YAML lines for the
+// settings section.
+func writeTestConfigWith(t *testing.T, logPath, settings string) string {
+	t.Helper()
 	cfg := fmt.Sprintf(`settings:
   interval: 1
   log_path: %s
   max_buffer_size: 100
+%s
 clickhouse:
   db: test_e2e
   table: access_log
@@ -77,6 +96,7 @@ nginx:
   log_format: '$remote_addr - $remote_user [$time_local] "$request" $status $bytes_sent "$http_referer" "$http_user_agent"'
 `,
 		logPath,
+		settings,
 		chHost(),
 		chPort(),
 		envOrDefault("CLICKHOUSE_USER", "default"),
@@ -260,4 +280,229 @@ nginx:
 	if err == nil {
 		t.Fatal("expected -check to fail with bad config, but it succeeded")
 	}
+}
+
+// TestIntegrationTail covers the default mode: follow the log file, flush on
+// the interval, serve health and metrics, and stop cleanly on SIGTERM.
+func TestIntegrationTail(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	logFile := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(logFile, []byte(testLogLines), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeTestConfigWith(t, logFile, `  filters:
+    - expr: 'status == 301'
+      action: drop
+  circuit_breaker:
+    enabled: true
+    threshold: 5
+    cooldown_secs: 1`)
+
+	cmd := exec.Command(bin, "-config_path", cfgPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+
+	waitForCount(t, 2) // one of the three lines is filtered out
+
+	// Lines appended while running are picked up too.
+	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(testLogLines); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	waitForCount(t, 4)
+
+	if status, body := httpGet(t, "http://localhost:2112/healthz"); status != http.StatusOK {
+		t.Errorf("healthz: got %d %s, want 200", status, body)
+	}
+	// The counters are updated just after the rows become visible.
+	missing := []string{
+		"nginx_clickhouse_lines_read_total 6",
+		"nginx_clickhouse_lines_processed_total 4",
+		"nginx_clickhouse_lines_filtered_total 2",
+		"nginx_clickhouse_clickhouse_up 1",
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(missing) > 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		_, metrics := httpGet(t, "http://localhost:2112/metrics")
+		missing = slices.DeleteFunc(missing, func(want string) bool {
+			return strings.Contains(metrics, want+"\n")
+		})
+	}
+	if len(missing) > 0 {
+		t.Errorf("missing metrics: %q", missing)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("exit after SIGTERM: %v", err)
+	}
+}
+
+// TestIntegrationDiskBufferRecovery checks that lines read while ClickHouse is
+// down stay in the disk buffer and are saved by the next run.
+func TestIntegrationDiskBufferRecovery(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	settings := fmt.Sprintf(`  retry:
+    max_retries: 1
+  circuit_breaker:
+    enabled: true
+    threshold: 1
+    cooldown_secs: 60
+  buffer:
+    type: disk
+    disk_path: %s`, t.TempDir())
+
+	run := func(port, input string) {
+		t.Helper()
+		cmd := exec.Command(bin, "-stdin", "-config_path", writeTestConfigWith(t, "/dev/null", settings))
+		// The environment overrides the config file, and CI sets this variable.
+		cmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+port)
+		cmd.Stdin = strings.NewReader(input)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("run against port %s: %v", port, err)
+		}
+	}
+
+	run("19999", testLogLines) // nothing listens here
+	if count := queryCount(t); count != 0 {
+		t.Fatalf("got %d rows while ClickHouse was unreachable, want 0", count)
+	}
+	run(chPort(), "")
+	if count := queryCount(t); count != 3 {
+		t.Errorf("got %d rows after recovery, want 3", count)
+	}
+}
+
+// replaceInFile swaps old for new in a config written by writeTestConfig.
+func replaceInFile(t *testing.T, path, old, new string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), old) {
+		t.Fatalf("%q not found in %s", old, path)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(string(data), old, new, 1)), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIntegrationJSONAsyncInsert loads a JSON log through ClickHouse async
+// inserts, with an enrichment that is resolved at startup.
+func TestIntegrationJSONAsyncInsert(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	logFile := filepath.Join(t.TempDir(), "access.json")
+	logs := `{"remote_addr":"192.0.2.1","time_local":"10/Oct/2026:13:55:36 +0000","request":"GET / HTTP/1.1","status":"200","bytes_sent":"10"}
+not json
+{"remote_addr":"192.0.2.2","time_local":"10/Oct/2026:13:55:37 +0000","request":"GET /x HTTP/1.1","status":"404","bytes_sent":"-"}
+`
+	if err := os.WriteFile(logFile, []byte(logs), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeTestConfigWith(t, logFile, "  enrichments:\n    hostname: auto")
+	replaceInFile(t, cfgPath, "nginx:\n", "  use_server_side_batching: true\nnginx:\n  log_format_type: json\n")
+	replaceInFile(t, cfgPath, "RemoteUser: remote_user", "RemoteUser: _hostname")
+
+	cmd := exec.Command(bin, "-once", "-config_path", cfgPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := clickhouse.Open(testConnOpts("test_e2e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows, onHost, bytesSent uint64
+	if err := c.QueryRow(context.Background(), "SELECT count(), countIf(RemoteUser = ?), toUInt64(sum(BytesSent)) FROM access_log", host).Scan(&rows, &onHost, &bytesSent); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 2 || onHost != 2 || bytesSent != 10 {
+		t.Errorf("got %d rows, %d with this hostname, %d bytes; want 2, 2, 10", rows, onHost, bytesSent)
+	}
+}
+
+// TestIntegrationCheckReportsProblems checks that -check names what is wrong
+// and exits with an error.
+func TestIntegrationCheckReportsProblems(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+	bin := buildBinary(t)
+
+	tests := []struct {
+		name, old, new string
+		want           []string
+	}{
+		{"unknown column", "RemoteAddr: remote_addr", "NoSuchColumn: remote_addr", []string{"NoSuchColumn", "Filters: 1 rules compiled"}},
+		{"unknown table", "table: access_log", "table: no_such_table", []string{`table "test_e2e.no_such_table" not found`}},
+		{"missing log file", "log_path: /dev/null", "log_path: /nonexistent/access.log", []string{"✗ Log file: /nonexistent/access.log"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfgPath := writeTestConfigWith(t, "/dev/null", "  filters:\n    - expr: 'status == 200'\n      action: drop")
+			replaceInFile(t, cfgPath, tt.old, tt.new)
+
+			out, err := exec.Command(bin, "-check", "-config_path", cfgPath).Output()
+			if err == nil {
+				t.Error("-check succeeded, want an error")
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("output does not contain %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
+func waitForCount(t *testing.T, want uint64) {
+	t.Helper()
+	var got uint64
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if got = queryCount(t); got == want {
+			return
+		}
+	}
+	t.Fatalf("got %d rows, want %d", got, want)
+}
+
+func httpGet(t *testing.T, url string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(body)
 }

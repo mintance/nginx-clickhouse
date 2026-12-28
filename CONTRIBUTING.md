@@ -26,6 +26,8 @@ go build -o nginx-clickhouse .
 | `make lint` | Run `gofmt` and `go vet` |
 | `make test` | Run unit tests with race detector |
 | `make test-integration` | Run integration tests (requires ClickHouse on `:9000`) |
+| `make test-e2e` | Run end-to-end tests with the built binary (requires ClickHouse on `:9000`) |
+| `make coverage` | Run all of the above and report combined coverage (requires ClickHouse on `:9000`) |
 
 ### Running Tests
 

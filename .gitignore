@@ -13,6 +13,10 @@ config.yml
 
 nginx-clickhouse
 
+# Coverage
+coverage/
+coverage.out
+
 # Worktrees
 .worktrees/
 

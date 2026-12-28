@@ -1,6 +1,9 @@
 package clickhouse
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/satyrius/gonx"
@@ -515,5 +518,33 @@ func TestBuildRowAllEnrichments(t *testing.T) {
 		if row[i] != want {
 			t.Errorf("row[%d]: expected %v, got %v", i, want, row[i])
 		}
+	}
+}
+
+// Setup mistakes must be reported before any connection is attempted, and name
+// the file or value to fix.
+func TestConnectReportsSetupErrors(t *testing.T) {
+	notPEM := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(notPEM, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		cfg  config.ClickHouseConfig
+		want string
+	}{
+		{"port", config.ClickHouseConfig{Port: "http"}, `invalid port "http"`},
+		{"missing CA file", config.ClickHouseConfig{Port: "9440", TLS: true, CACert: "/nonexistent/ca.pem"}, "read CA cert"},
+		{"CA file without certificates", config.ClickHouseConfig{Port: "9440", TLS: true, CACert: notPEM}, "invalid CA cert"},
+		{"missing client certificate", config.ClickHouseConfig{Port: "9440", TLS: true, TLSCertPath: "/nonexistent/c.crt", TLSKeyPath: "/nonexistent/c.key"}, "load client certificate"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := NewClient(&config.Config{ClickHouse: tt.cfg}).connect()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got error %v, want it to contain %q", err, tt.want)
+			}
+		})
 	}
 }
