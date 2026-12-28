@@ -30,59 +30,56 @@ func NewParser(cfg *config.Config) (*Parser, error) {
 	return gonx.NewNginxParser(nginxConfig, cfg.Nginx.LogType)
 }
 
-// ParseField converts a raw NGINX log field value to the appropriate Go type
+// ParseField is like [ConvertField], but logs values that can't be converted
+// and returns them as raw strings.
+func ParseField(key, value string) any {
+	v, err := ConvertField(key, value)
+	if err != nil {
+		logrus.WithFields(logrus.Fields{"field": key, "value": value}).WithError(err).Error("cannot convert field")
+		return value
+	}
+	return v
+}
+
+// ConvertField converts a raw NGINX log field value to the appropriate Go type
 // based on the field name. Time fields are reformatted to the ClickHouse
 // DateTime layout, integer fields are converted to int64, and float fields to
-// float64. Missing numeric values are returned as nil; invalid numeric values
-// are logged and returned as strings. Unknown fields are returned as strings.
-func ParseField(key, value string) any {
+// float64. Numeric fields without a value ("-" or empty) are nil. Unknown
+// fields are returned as strings.
+func ConvertField(key, value string) (any, error) {
 	switch key {
 	case "time_local":
 		t, err := time.Parse(config.NginxTimeLayout, value)
 		if err != nil {
-			return value
+			return nil, err
 		}
-		return t.Format(config.CHTimeLayout)
-
-	case "remote_addr", "remote_user", "request", "http_referer",
-		"http_user_agent", "request_method", "https":
-		return value
+		return t.Format(config.CHTimeLayout), nil
 
 	case "bytes_sent", "connections_waiting", "connections_active",
 		"status", "connection", "request_length", "body_bytes_sent":
-		val, err := ParseNumber(key, value)
-		if err != nil {
-			logrus.WithFields(logrus.Fields{"field": key, "value": value}).WithError(err).Error("cannot convert to int")
-			return value
+		n, err := ParseNumber(key, value)
+		if err != nil || n == nil {
+			return nil, err
 		}
-		if val == nil {
-			return nil
-		}
-		n, ok := val.(int64)
+		i, ok := n.(int64)
 		if !ok {
-			err = fmt.Errorf("not an integer")
-			logrus.WithFields(logrus.Fields{"field": key, "value": value}).WithError(err).Error("cannot convert to int")
-			return value
+			return nil, fmt.Errorf("%q is not an integer", value)
 		}
-		return n
+		return i, nil
 
 	case "request_time", "upstream_connect_time", "upstream_header_time",
 		"upstream_response_time", "msec":
-		val, err := ParseNumber(key, value)
-		if err != nil {
-			logrus.WithFields(logrus.Fields{"field": key, "value": value}).WithError(err).Error("cannot convert to float")
-			return value
+		n, err := ParseNumber(key, value)
+		if err != nil || n == nil {
+			return nil, err
 		}
-		if val == nil {
-			return nil
+		if i, ok := n.(int64); ok {
+			return float64(i), nil
 		}
-		if n, ok := val.(int64); ok {
-			return float64(n)
-		}
-		return val
+		return n, nil
 
 	default:
-		return value
+		return value, nil
 	}
 }
 
@@ -190,4 +187,37 @@ func ParseLogs(parser *Parser, logLines []string) []LogEntry {
 	}
 
 	return entries
+}
+
+// ParseLine parses a single raw NGINX log line. A nil parser means the line
+// is parsed as JSON (log_format escape=json); otherwise the text format of
+// parser is used.
+func ParseLine(parser *Parser, line string) (LogEntry, error) {
+	if parser == nil {
+		entry, err := ParseJSONLine(line)
+		if err != nil {
+			return nil, err
+		}
+		return entry, nil
+	}
+
+	entry, err := parser.ParseString(line)
+	if err != nil {
+		// The gonx error repeats the whole line and the format's regexp.
+		return nil, errors.New("line does not match log_format")
+	}
+	return entry, nil
+}
+
+// EntryFields returns all raw fields of entry, or nil if the entry type does
+// not expose its fields.
+func EntryFields(entry LogEntry) map[string]string {
+	switch e := entry.(type) {
+	case *gonx.Entry:
+		return e.Fields()
+	case *JSONEntry:
+		return e.Fields()
+	default:
+		return nil
+	}
 }

@@ -482,6 +482,34 @@ func TestIntegrationCheckReportsProblems(t *testing.T) {
 	}
 }
 
+// TestIntegrationParse checks the -parse exit code, and that it works without
+// ClickHouse.
+func TestIntegrationParse(t *testing.T) {
+	bin := buildBinary(t)
+	cfgPath := writeTestConfig(t, "/dev/null")
+
+	for _, tt := range []struct {
+		name, input string
+		ok          bool
+	}{
+		{"valid lines", testLogLines, true},
+		{"unparseable line", "garbage\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(bin, "-parse", "-config_path", cfgPath)
+			cmd.Env = append(os.Environ(), "CLICKHOUSE_PORT=19999") // nothing listens here
+			cmd.Stdin = strings.NewReader(tt.input)
+			out, err := cmd.Output()
+			if (err == nil) != tt.ok {
+				t.Errorf("got error %v, want success=%v", err, tt.ok)
+			}
+			if got, want := strings.Count(string(out), "\n"), strings.Count(tt.input, "\n"); got != want {
+				t.Errorf("got %d output lines, want %d:\n%s", got, want, out)
+			}
+		})
+	}
+}
+
 func waitForCount(t *testing.T, want uint64) {
 	t.Helper()
 	var got uint64

@@ -225,3 +225,61 @@ func TestParseLogsEmpty(t *testing.T) {
 		t.Errorf("expected 0 entries for empty input, got %d", len(entries))
 	}
 }
+
+func TestParseLineText(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Nginx.LogType = "main"
+	cfg.Nginx.LogFormat = `$remote_addr "$request" $status`
+	parser, err := NewParser(cfg)
+	if err != nil {
+		t.Fatalf("NewParser: %v", err)
+	}
+
+	entry, err := ParseLine(parser, `10.0.0.1 "GET / HTTP/1.1" 200`)
+	if err != nil {
+		t.Fatalf("ParseLine: %v", err)
+	}
+	fields := EntryFields(entry)
+	if fields["remote_addr"] != "10.0.0.1" || fields["status"] != "200" {
+		t.Errorf("unexpected fields: %v", fields)
+	}
+
+	if _, err := ParseLine(parser, "not a log line"); err == nil {
+		t.Error("expected error for non-matching line")
+	}
+}
+
+func TestParseLineJSON(t *testing.T) {
+	entry, err := ParseLine(nil, `{"remote_addr":"10.0.0.1","status":200}`)
+	if err != nil {
+		t.Fatalf("ParseLine: %v", err)
+	}
+	fields := EntryFields(entry)
+	if fields["remote_addr"] != "10.0.0.1" || fields["status"] != "200" {
+		t.Errorf("unexpected fields: %v", fields)
+	}
+
+	entry, err = ParseLine(nil, "{bad")
+	if err == nil {
+		t.Error("expected error for invalid JSON")
+	}
+	if entry != nil {
+		t.Errorf("expected nil entry on error, got %#v", entry)
+	}
+}
+
+func TestParseJSONLineRejectsNonObjects(t *testing.T) {
+	for _, line := range []string{"null", "[]", `"text"`, "1", ""} {
+		if entry, err := ParseJSONLine(line); err == nil {
+			t.Errorf("%q: got entry %v, want an error", line, entry.Fields())
+		}
+	}
+}
+
+func TestConvertFieldRejectsBadNumbers(t *testing.T) {
+	for _, f := range [][2]string{{"status", "abc"}, {"status", "200.5"}, {"request_time", "fast"}, {"time_local", "yesterday"}} {
+		if v, err := ConvertField(f[0], f[1]); err == nil {
+			t.Errorf("%s=%q: got %#v, want an error", f[0], f[1], v)
+		}
+	}
+}

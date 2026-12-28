@@ -3,6 +3,7 @@ package clickhouse
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -546,5 +547,50 @@ func TestConnectReportsSetupErrors(t *testing.T) {
 				t.Errorf("got error %v, want it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestPreview(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.ClickHouse.Columns = map[string]string{
+		"RemoteAddr":  "remote_addr",
+		"Status":      "status",
+		"StatusClass": "_status_class",
+		"Hostname":    "_hostname",
+		"Upstream":    "upstream_response_time",
+		"Upstream2":   "upstream_response_time",
+		"RequestTime": "request_time",
+		"BytesSent":   "bytes_sent",
+	}
+	cfg.Settings.Enrichments.Hostname = "web-1"
+
+	parser := gonx.NewParser(`$remote_addr $status $request_time $bytes_sent`)
+	entry, err := parser.ParseString(`192.168.1.1 404 fast -`)
+	if err != nil {
+		t.Fatalf("ParseString: %v", err)
+	}
+
+	p := Preview(cfg, entry)
+
+	want := map[string]any{
+		"RemoteAddr":  "192.168.1.1",
+		"Status":      int64(404),
+		"StatusClass": "4xx",
+		"Hostname":    "web-1",
+		"Upstream":    nil,
+		"Upstream2":   nil,
+		"RequestTime": "fast",
+		"BytesSent":   nil,
+	}
+	for col, v := range want {
+		if got, ok := p.Columns[col]; !ok || got != v {
+			t.Errorf("%s: got %#v, want %#v", col, got, v)
+		}
+	}
+	if !slices.Equal(p.Missing, []string{"upstream_response_time"}) {
+		t.Errorf("got missing %v, want [upstream_response_time]", p.Missing)
+	}
+	if !slices.Equal(p.Invalid, []string{"request_time"}) {
+		t.Errorf("got invalid %v, want [request_time]", p.Invalid)
 	}
 }

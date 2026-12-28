@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -35,12 +36,14 @@ var (
 	checkMode bool
 	onceMode  bool
 	stdinMode bool
+	parseMode bool
 )
 
 func init() {
 	flag.BoolVar(&checkMode, "check", false, "Validate config and ClickHouse connectivity, then exit.")
 	flag.BoolVar(&onceMode, "once", false, "Read the log file from start to end, flush, and exit.")
 	flag.BoolVar(&stdinMode, "stdin", false, "Read log lines from stdin instead of a file.")
+	flag.BoolVar(&parseMode, "parse", false, "Parse log lines from stdin, print fields, column values, and filter decisions as JSON, then exit. Does not connect to ClickHouse.")
 }
 
 var (
@@ -142,6 +145,13 @@ func main() {
 			logrus.Fatal("invalid filter rules: ", err)
 		}
 		logrus.WithField("rules", len(cfg.Settings.Filters)).Info("filter rules compiled")
+	}
+
+	if parseMode {
+		if !runParse(cfg, parser, filterChain, os.Stdin, os.Stdout) {
+			os.Exit(1)
+		}
+		return
 	}
 
 	if cfg.ClickHouse.UseServerSideBatching {
@@ -535,4 +545,68 @@ func runCheck(cfg *configParser.Config, parser *nginx.Parser, client *clickhouse
 		fmt.Println("\nSome checks failed.")
 		os.Exit(1)
 	}
+}
+
+// parseResult is the -parse output for a single log line.
+type parseResult struct {
+	Line    int               `json:"line"`
+	Raw     string            `json:"raw,omitempty"`
+	Error   string            `json:"error,omitempty"`
+	Fields  map[string]string `json:"fields,omitempty"`
+	Columns map[string]any    `json:"columns,omitempty"`
+	Missing []string          `json:"missing,omitempty"`
+	Invalid []string          `json:"invalid,omitempty"`
+	Filter  *filter.Decision  `json:"filter,omitempty"`
+}
+
+// runParse reads log lines from r and writes one JSON object per non-empty
+// line to w, describing the parsed fields, the column values that would be
+// inserted, mapped fields that are missing or invalid, and the filter decision.
+// It reports false if any line failed to parse, had such fields, or made a
+// filter expression fail.
+func runParse(cfg *configParser.Config, parser *nginx.Parser, fc *filter.Chain, r io.Reader, w io.Writer) bool {
+	allOK := true
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024) // max 1MB per line
+	for n := 1; scanner.Scan(); n++ {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		res := parseResult{Line: n}
+		entry, err := nginx.ParseLine(parser, line)
+		if err != nil {
+			res.Raw = line
+			res.Error = err.Error()
+			allOK = false
+		} else {
+			res.Fields = nginx.EntryFields(entry)
+			p := clickhouse.Preview(cfg, entry)
+			res.Columns, res.Missing, res.Invalid = p.Columns, p.Missing, p.Invalid
+			if len(res.Missing) > 0 || len(res.Invalid) > 0 {
+				allOK = false
+			}
+			if fc != nil {
+				d := fc.Explain(entry)
+				res.Filter = &d
+				if len(d.Errors) > 0 {
+					allOK = false
+				}
+			}
+		}
+
+		if err := enc.Encode(res); err != nil {
+			logrus.WithError(err).Error("write parse result")
+			return false
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		logrus.WithError(err).Error("error reading input")
+		return false
+	}
+	return allOK
 }

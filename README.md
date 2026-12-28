@@ -27,6 +27,7 @@ Simple NGINX access log parser and transporter to ClickHouse database. Uses the 
 - **Circuit breaker** to fast-fail when ClickHouse is persistently down
 - **Bulk loading** (`-once`) — read an entire log file and exit
 - **Stdin support** (`-stdin`) — pipe or stream logs from other tools
+- **Parse preview** (`-parse`) — see what each log line becomes, offline, before deploying a config
 - **Graceful shutdown** — flushes buffer on SIGTERM/SIGINT or EOF
 - `/healthz` endpoint for Kubernetes liveness/readiness probes
 - Prometheus metrics: buffer size, flush latency, parse errors, circuit breaker state
@@ -619,6 +620,35 @@ All checks passed.
 ```
 
 Validates: config syntax, log file existence, ClickHouse connectivity, database/table existence, and column mapping against the actual table schema. Exits with code 1 if any check fails.
+
+## Parse Preview (`-parse`)
+
+`-check` confirms the config loads. `-parse` shows what it does to real lines. It reads log lines from stdin and prints one JSON object per line with the raw parsed fields, the value each ClickHouse column would receive (enrichments included), mapped fields that are missing or invalid, and which filter rule (if any) drops it. Nothing is sent to ClickHouse, and no connection is needed.
+
+```sh
+tail -n 20 /var/log/nginx/access.log | ./nginx-clickhouse -config_path=config/config.yml -parse
+```
+
+Output (one line per log entry, formatted here for readability):
+```json
+{
+  "line": 1,
+  "fields": {"remote_addr": "66.249.66.1", "request": "GET /health HTTP/1.1", "status": "200", "request_time": "0.001", "...": "..."},
+  "columns": {"RemoteAddr": "66.249.66.1", "Status": 200, "StatusClass": "2xx", "IsBot": "1", "BotName": "Googlebot", "TimeLocal": "2026-11-03 10:00:00", "Upstream": null},
+  "missing": ["upstream_response_time"],
+  "filter": {"kept": false, "rule": 0, "expr": "request contains \"/health\""}
+}
+```
+
+- `error` (with `raw`) appears instead when a line doesn't match `log_format` or isn't valid JSON.
+- `missing` lists mapped source fields the line doesn't contain. This usually means `log_format` and `columns` disagree.
+- `invalid` lists mapped source fields whose value can't be converted, such as text in a numeric field.
+- A `null` column value is stored as `NULL` in nullable columns and as `0` or `""` in others. Non-nullable date columns reject the row instead.
+- `filter` appears when filters are configured. `rule` is the index of the dropping rule (`-1` = kept). Sampled rules are assumed to apply their action, and their indices are listed in `sampled`, since the real outcome is random. A rule whose expression fails on the line is listed in `errors` and keeps the line.
+
+`-parse` doesn't see your table, so it can't catch problems that depend on column types, such as an IPv6 client in an `IPv4` column. Rows rejected for those reasons are logged when the service inserts them. It also shows numeric fields as numbers, while a `String` column stores the text as logged.
+
+Exits with code 1 if any line failed to parse, had missing or invalid fields, or made a filter expression fail, so it can also gate config changes in CI. Pipe through `jq` to dig in, e.g. `... -parse | jq 'select(.filter.kept == false)'`.
 
 ## Contributing
 
