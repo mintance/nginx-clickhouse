@@ -275,3 +275,11 @@ func TestParseJSONLineRejectsNonObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestConvertFieldRejectsBadNumbers(t *testing.T) {
+	for _, f := range [][2]string{{"status", "abc"}, {"status", "200.5"}, {"request_time", "fast"}, {"time_local", "yesterday"}} {
+		if v, err := ConvertField(f[0], f[1]); err == nil {
+			t.Errorf("%s=%q: got %#v, want an error", f[0], f[1], v)
+		}
+	}
+}

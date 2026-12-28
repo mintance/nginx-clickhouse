@@ -205,3 +205,25 @@ func TestRunParseFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestRunParseFilterError(t *testing.T) {
+	fc, err := filter.NewChain([]configParser.FilterRule{{Expr: "int(request) > 5", Action: "drop"}}, []string{"request"})
+	if err != nil {
+		t.Fatalf("NewChain: %v", err)
+	}
+	var out bytes.Buffer
+	if runParse(&configParser.Config{}, nil, fc, strings.NewReader(`{"request":"GET /"}`), &out) {
+		t.Errorf("runParse reported success; output:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), `"errors":[`) {
+		t.Errorf("output has no filter error:\n%s", out.String())
+	}
+}
+
+// A line over the 1 MB limit stops the scan, which must not look like success.
+func TestRunParseLineTooLong(t *testing.T) {
+	line := `{"request":"` + strings.Repeat("a", 2<<20) + `"}`
+	if runParse(&configParser.Config{}, nil, nil, strings.NewReader(line), io.Discard) {
+		t.Error("runParse reported success for a line it could not read")
+	}
+}

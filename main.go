@@ -562,7 +562,8 @@ type parseResult struct {
 // runParse reads log lines from r and writes one JSON object per non-empty
 // line to w, describing the parsed fields, the column values that would be
 // inserted, mapped fields that are missing or invalid, and the filter decision.
-// It reports false if any line failed to parse or had such fields.
+// It reports false if any line failed to parse, had such fields, or made a
+// filter expression fail.
 func runParse(cfg *configParser.Config, parser *nginx.Parser, fc *filter.Chain, r io.Reader, w io.Writer) bool {
 	allOK := true
 	enc := json.NewEncoder(w)
@@ -592,6 +593,9 @@ func runParse(cfg *configParser.Config, parser *nginx.Parser, fc *filter.Chain, 
 			if fc != nil {
 				d := fc.Explain(entry)
 				res.Filter = &d
+				if len(d.Errors) > 0 {
+					allOK = false
+				}
 			}
 		}
 

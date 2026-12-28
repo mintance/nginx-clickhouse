@@ -511,3 +511,19 @@ func TestExplainEmptyChain(t *testing.T) {
 		t.Errorf("got kept=%v rule=%d, want kept=true rule=-1", d.Kept, d.Rule)
 	}
 }
+
+// A rule whose expression fails on an entry keeps it, in Explain as in Apply.
+func TestExplainExpressionError(t *testing.T) {
+	chain, err := NewChain([]config.FilterRule{{Expr: "int(request) > 5", Action: "drop"}}, []string{"request"})
+	if err != nil {
+		t.Fatalf("NewChain: %v", err)
+	}
+	entry := &testEntry{fields: map[string]string{"request": "not a number"}}
+
+	if d := chain.Explain(entry); !d.Kept || len(d.Errors) != 1 {
+		t.Errorf("Explain: got %+v, want the entry kept with one error", d)
+	}
+	if kept := chain.Apply([]nginx.LogEntry{entry}); len(kept) != 1 {
+		t.Errorf("Apply kept %d entries, want 1", len(kept))
+	}
+}
