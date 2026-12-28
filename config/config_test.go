@@ -153,6 +153,7 @@ func TestSetEnvVariablesPartial(t *testing.T) {
 	cfg.ClickHouse.Host = "original-host"
 
 	t.Setenv("LOG_PATH", "/new/path.log")
+	t.Setenv("CLICKHOUSE_HOST", "") // may be set for the integration tests
 
 	cfg.SetEnvVariables()
 
