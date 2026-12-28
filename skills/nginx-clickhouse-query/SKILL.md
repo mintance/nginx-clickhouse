@@ -14,7 +14,9 @@ One row per request, written by nginx-clickhouse. The default table is `metrics.
 1. Connect with the ClickHouse MCP server or `clickhouse-client`, using a read-only user if there is one. Only run `SELECT`, `SHOW` and `DESCRIBE`. Setup guide: https://github.com/mintance/nginx-clickhouse/blob/master/docs/querying-with-ai.md
 2. Run `DESCRIBE TABLE metrics.nginx`. Use only columns that exist.
 3. Find out whether filters drop or sample traffic: read `settings.filters` in the nginx-clickhouse config or `FILTER_RULES`, or ask the user. If 90% of 2xx rows are dropped, plain counts and error rates are wrong. Correct for it, and say so in the answer.
-4. Check that the times make sense: `SELECT max(TimeLocal), now(), timezone() FROM metrics.nginx`. On a busy site the first two should be close. If they are hours apart, the times are shifted, so use `max(TimeLocal)` instead of `now()` as the reference and tell the user.
+4. Check that the times make sense: `SELECT max(TimeLocal), now(), timezone() FROM metrics.nginx`. On a busy site the first two should be close. If they are hours apart, find out why before you answer, and tell the user:
+   - **No new rows:** the import has stopped, or only old logs were imported. Don't present old traffic as recent.
+   - **Shifted times:** NGINX and nginx-clickhouse ran in different time zones. Confirm it by comparing one log line with its stored row. Then shift the bounds of both `TimeLocal` and `Date` by that offset, so that the answer still covers the period the user asked about.
 
 ## Columns
 

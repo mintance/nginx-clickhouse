@@ -75,10 +75,12 @@ ORDER BY requests DESC;
 
 ## Top external referrers (humans only)
 
+Replace `example.com` with the site's own domains, or internal links will fill the list.
+
 ```sql
 SELECT RefererDomain, count() AS requests
 FROM metrics.nginx
-WHERE RefererDomain != '' AND IsBot = 0 AND Date >= today() - 7
+WHERE RefererDomain NOT IN ('', 'example.com', 'www.example.com') AND IsBot = 0 AND Date >= today() - 7
 GROUP BY RefererDomain
 ORDER BY requests DESC
 LIMIT 20;

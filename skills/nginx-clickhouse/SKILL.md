@@ -79,8 +79,8 @@ One JSON object per line:
 | `error` | The line doesn't match `log_format`, or isn't a JSON object |
 | `missing` | Mapped fields the line doesn't have. `log_format` and `columns` disagree |
 | `invalid` | Values that can't be converted, such as text in a numeric field |
-| `columns` | The value for each column. `null` is stored as NULL, or as 0 or empty if the column isn't nullable |
-| `filter` | `kept: false` means a filter drops the line. `expr` is the rule, and `errors` lists rules that failed |
+| `columns` | The value for each column. `null` means there is no value. It is stored as NULL in nullable columns and as 0 in other numeric columns. `String` columns get the text from the log, such as `-`. Date and time columns that aren't nullable reject the row |
+| `filter` | `kept: false` means a filter drops the line. `expr` is the rule, and `errors` lists rules that failed. For rules listed in `sampled`, the result is random in real use; `-parse` assumes the rule applies. With a rule that drops 90% of matching lines, `kept: false` means "probably dropped" |
 
 The exit code is 1 if any line has `error`, `missing`, `invalid` or a filter error. A line dropped by a filter is not a failure.
 
