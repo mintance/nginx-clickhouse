@@ -11,7 +11,7 @@ logs/*.log
 # Config
 config.yml
 
-nginx-clickhouse
+/nginx-clickhouse
 
 # Coverage
 coverage/
