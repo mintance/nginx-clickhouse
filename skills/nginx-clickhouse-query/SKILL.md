@@ -13,7 +13,21 @@ One row per request, written by nginx-clickhouse. The default table is `metrics.
 
 1. Connect with the ClickHouse MCP server or `clickhouse-client`, using a read-only user if there is one. Only run `SELECT`, `SHOW` and `DESCRIBE`. Setup guide: https://github.com/mintance/nginx-clickhouse/blob/master/docs/querying-with-ai.md
 2. Run `DESCRIBE TABLE metrics.nginx`. Use only columns that exist.
-3. Find out whether filters drop or sample traffic: read `settings.filters` in the nginx-clickhouse config or `FILTER_RULES`, or ask the user. If 90% of 2xx rows are dropped, plain counts and error rates are wrong. Correct for it, and say so in the answer.
+3. Find out whether filters drop or sample traffic: read `settings.filters` in the nginx-clickhouse config or `FILTER_RULES`, or ask the user. A `drop` rule with `sample_rate: 0.9` drops 90% of the matching rows and keeps 10%, so each stored row stands for 10 requests. Then every number that includes those rows needs a weight, percentiles too:
+
+   ```sql
+   -- 90% of 2xx rows are dropped
+   WITH if(Status BETWEEN 200 AND 299, 10, 1) AS weight
+   SELECT
+       sum(weight) AS requests,
+       100 * sumIf(weight, Status >= 500) / requests AS error_percent,
+       sum(BytesSent * weight) AS bytes,
+       quantileExactWeighted(0.95)(RequestTime, weight) AS p95_seconds
+   FROM metrics.nginx
+   WHERE Date = yesterday()
+   ```
+
+   Give the corrected numbers as the answer, and say that they are estimates. If you can't find out about filters, say first that the numbers count stored rows only and may be too low.
 4. Check that the times make sense: `SELECT max(TimeLocal), now(), timezone() FROM metrics.nginx`. On a busy site the first two should be close. If they are hours apart, find out why before you answer, and tell the user:
    - **No new rows:** the import has stopped, or only old logs were imported. Don't present old traffic as recent.
    - **Shifted times:** NGINX and nginx-clickhouse ran in different time zones. Confirm it by comparing one log line with its stored row. Then shift the bounds of both `TimeLocal` and `Date` by that offset, so that the answer still covers the period the user asked about.
@@ -42,7 +56,7 @@ These are the names from the recommended schema.
 - Filter on both `Date`, which skips whole partitions, and `TimeLocal`:
   `WHERE Date >= today() - 1 AND TimeLocal >= now() - INTERVAL 1 HOUR`
 - Filtering on `Status` is fast, because the table is sorted by `(Status, TimeLocal)`.
-- For latency, use `quantile(0.95)(RequestTime)` together with the request count. An average hides slow requests, and a p95 of ten requests means little.
+- For latency, use `quantile(0.95)(RequestTime)`, or the weighted version above if rows are sampled, together with the request count. An average hides slow requests, and a p95 of ten requests means little.
 - Decide whether bots belong in the answer. For questions about visitors, add `IsBot = 0`.
 - Bot detection uses the User-Agent, which anyone can fake. Don't present a bot name as proof of who made the request.
 - Rows older than the table's TTL are gone. It is 180 days in the recommended schema.
