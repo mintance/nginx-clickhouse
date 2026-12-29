@@ -221,6 +221,8 @@ http {
 }
 ```
 
+If you add `$upstream_*` variables, put them in quotes, both here and in the config: `"$upstream_response_time"`. They can hold several values, such as `0.900, 0.400`. Without quotes, only the first is read, and no error is shown.
+
 ### 2. Enable Access Log
 
 In your site config (`/etc/nginx/sites-enabled/my-site.conf`):
