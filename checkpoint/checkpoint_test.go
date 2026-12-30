@@ -237,8 +237,8 @@ func TestStoreFileIsReadableByOthers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := LogPath(path); got != "" {
-		t.Errorf("LogPath() without a file = %q, want none", got)
+	if got, err := LogPath(path); got != "" || err != nil {
+		t.Errorf("LogPath() without a file = %q, %v, want none", got, err)
 	}
 	if err := store.Save(Position{File: "f", Offset: 1}); err != nil {
 		t.Fatal(err)
@@ -250,13 +250,13 @@ func TestStoreFileIsReadableByOthers(t *testing.T) {
 	if info.Mode().Perm() != 0o644 {
 		t.Errorf("mode = %v, want 0644", info.Mode().Perm())
 	}
-	if got := LogPath(path); got != "a.log" {
-		t.Errorf("LogPath() = %q, want a.log", got)
+	if got, err := LogPath(path); got != "a.log" || err != nil {
+		t.Errorf("LogPath() = %q, %v, want a.log", got, err)
 	}
 	if err := os.WriteFile(path, []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := LogPath(path); got != "" {
-		t.Errorf("LogPath() of an invalid file = %q, want none", got)
+	if got, err := LogPath(path); err == nil {
+		t.Errorf("LogPath() of an invalid file = %q, want an error", got)
 	}
 }

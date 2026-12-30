@@ -61,35 +61,34 @@ func NewStore(path, logPath string) (*Store, error) {
 }
 
 // LogPath returns the path of the log that the checkpoint at path belongs to, or
-// "" if there is no valid checkpoint.
-func LogPath(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
+// "" if there is no checkpoint yet.
+func LogPath(path string) (string, error) {
+	st, err := read(path)
+	return st.LogPath, err
+}
+
+// read returns the state in the file at path, or an empty one without a file.
+func read(path string) (state, error) {
 	var st state
-	if json.Unmarshal(data, &st) != nil {
-		return ""
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
 	}
-	return st.LogPath
+	if err != nil {
+		return st, fmt.Errorf("reading checkpoint: %w", err)
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		return state{}, fmt.Errorf("parsing checkpoint %s: %w", path, err)
+	}
+	return st, nil
 }
 
 // Load returns the saved position. It is zero if nothing was saved yet, or if
 // the checkpoint belongs to another log path.
 func (s *Store) Load() (Position, error) {
-	data, err := os.ReadFile(s.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return Position{}, nil
-	}
-	if err != nil {
-		return Position{}, fmt.Errorf("reading checkpoint: %w", err)
-	}
-	var st state
-	if err := json.Unmarshal(data, &st); err != nil {
-		return Position{}, fmt.Errorf("parsing checkpoint %s: %w", s.path, err)
-	}
-	if st.LogPath != s.logPath {
-		return Position{}, nil
+	st, err := read(s.path)
+	if err != nil || st.LogPath != s.logPath {
+		return Position{}, err
 	}
 	s.lastSeq = st.Seq
 	return st.Position, nil
@@ -113,11 +112,9 @@ func (s *Store) Save(p Position) error {
 	}
 	defer os.Remove(f.Name()) // fails after the rename, which is fine
 	_, err = f.Write(append(data, '\n'))
-	if err == nil {
-		// An import can run as another user than the service, which must still
-		// be able to read the file.
-		err = f.Chmod(0o644)
-	}
+	// An import can run as another user than the service, which must still be able
+	// to read the file. Some network drives don't support this.
+	_ = f.Chmod(0o644)
 	if err == nil {
 		err = f.Sync()
 	}

@@ -581,7 +581,8 @@ func TestRunRetriesAfterErrors(t *testing.T) {
 	expect(t, tail.lines, "b")
 }
 
-// A copy made by hand can lack the lines logged after it was made.
+// A copy made by hand can lack the lines logged after it was made, or have those
+// of the next file too.
 func TestResumeWithPartialCopy(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "access.log")
@@ -589,7 +590,9 @@ func TestResumeWithPartialCopy(t *testing.T) {
 	pos := expect(t, start(t, Config{Path: path}), "a")
 	writeFile(t, filepath.Join(dir, "access-backup.log"), "a\nb\n")
 	writeFile(t, path+".1", "a\nb\nc\n")
-	writeFile(t, path+".old", "a\n")
+	writeFile(t, path+".all", "a\nb\nc\nd\n")
 	writeFile(t, path, "d\n")
-	expect(t, start(t, Config{Path: path, Resume: pos}), "b", "c", "d")
+	lines := start(t, Config{Path: path, Resume: pos})
+	expect(t, lines, "b", "c", "d")
+	expectNone(t, lines)
 }

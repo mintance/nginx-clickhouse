@@ -244,10 +244,11 @@ func main() {
 	// position of the service.
 	tailMode := !onceMode && !stdinMode
 	logPath := cfg.Settings.LogPath
-	if !tailMode && !buffered.IsZero() {
+	if !tailMode && !buffered.IsZero() && !tail.Owns(logPath, buffered) {
 		// Here log_path can be the file to import instead of the service's log.
-		if p := checkpoint.LogPath(checkpointPath(cfg)); p != "" {
-			logPath = p
+		var err error
+		if logPath, err = checkpoint.LogPath(checkpointPath(cfg)); err != nil {
+			logrus.WithError(err).Fatal("can't import: the buffer has lines of the service, but its read position is unknown")
 		}
 	}
 	if !tail.Owns(logPath, buffered) {
