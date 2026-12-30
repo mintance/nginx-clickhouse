@@ -109,9 +109,6 @@ func TestMemoryBufferTakeRetry(t *testing.T) {
 	if err != nil || first == nil {
 		t.Fatalf("first Take() = %v, %v; want batch", first, err)
 	}
-	if first.Retried {
-		t.Error("first Take().Retried = true, want false")
-	}
 	if err := buf.Write("c", checkpoint.Position{}); err != nil {
 		t.Fatalf("Write(c): unexpected error: %v", err)
 	}
@@ -125,9 +122,6 @@ func TestMemoryBufferTakeRetry(t *testing.T) {
 	}
 	if second.Token != first.Token {
 		t.Errorf("second Take().Token = %q, want %q", second.Token, first.Token)
-	}
-	if !second.Retried {
-		t.Error("second Take().Retried = false, want true")
 	}
 	if buf.Len() != 3 {
 		t.Errorf("Len() = %d, want 3", buf.Len())
@@ -148,9 +142,6 @@ func TestMemoryBufferTakeRetry(t *testing.T) {
 	}
 	if next.Token == first.Token {
 		t.Error("Token after Commit equals the committed token, want a new one")
-	}
-	if next.Retried {
-		t.Error("Take() after Commit Retried = true, want false")
 	}
 }
 

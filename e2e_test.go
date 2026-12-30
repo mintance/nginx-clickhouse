@@ -522,6 +522,55 @@ func TestIntegrationRestart(t *testing.T) {
 	}
 }
 
+// TestIntegrationImportFromServiceBuffer checks that an import that saves the
+// lines a service left in its buffer also moves the position of the service, and
+// that the start position with seek_from_end survives a restart before any save.
+func TestIntegrationImportFromServiceBuffer(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "access.log")
+	appendLines(t, logFile, linesOfMinute(1))
+	cfgPath := writeTestConfigWith(t, logFile, "  seek_from_end: true\n  buffer:\n    type: disk\n    disk_path: "+t.TempDir())
+
+	// Nothing to read yet. The lines logged before the next start must be read.
+	cmd := startService(t, cfgPath, "19999")
+	time.Sleep(time.Second)
+	stopService(t, cmd, syscall.SIGKILL)
+	appendLines(t, logFile, linesOfMinute(2))
+
+	cmd = startService(t, cfgPath, "19999")
+	time.Sleep(1500 * time.Millisecond)
+	stopService(t, cmd, syscall.SIGKILL)
+
+	other := filepath.Join(dir, "other")
+	appendLines(t, other, linesOfMinute(3))
+	importCmd := exec.Command(buildBinary(t), "-stdin", "-config_path", cfgPath)
+	input, err := os.Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	importCmd.Stdin = input
+	importCmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+chPort())
+	if out, err := importCmd.CombinedOutput(); err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if count := queryCount(t); count != 6 {
+		t.Fatalf("got %d rows after the import, want 6", count)
+	}
+
+	appendLines(t, logFile, linesOfMinute(4))
+	cmd = startService(t, cfgPath, chPort())
+	waitForCount(t, 9)
+	time.Sleep(1200 * time.Millisecond)
+	stopService(t, cmd, syscall.SIGTERM)
+	if count := queryCount(t); count != 9 {
+		t.Errorf("got %d rows, want 9", count)
+	}
+}
+
 // TestIntegrationHealthWithoutTraffic checks that the service is ready before
 // the first line arrives, and alive while ClickHouse is down.
 func TestIntegrationHealthWithoutTraffic(t *testing.T) {

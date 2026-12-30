@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -217,9 +218,51 @@ func TestWaitWrite(t *testing.T) {
 	if err := waitWrite(buf, line, buffer.ErrBufferFull, stop); !errors.Is(err, errStopped) {
 		t.Errorf("got %v, want errStopped", err)
 	}
+	// The buffer can become empty just after it refused the line.
+	if err := waitWrite(buffer.NewMemoryBuffer(1), line, buffer.ErrBufferFull, nil); err != nil {
+		t.Errorf("line dropped although the buffer has room: %v", err)
+	}
 	// A line that can never fit must not block reading.
 	if err := waitWrite(buffer.NewMemoryBuffer(0), line, buffer.ErrBufferFull, nil); !errors.Is(err, buffer.ErrBufferFull) {
 		t.Errorf("got %v, want ErrBufferFull", err)
+	}
+}
+
+func TestCheckpointBuffer(t *testing.T) {
+	store, err := checkpoint.NewStore(filepath.Join(t.TempDir(), "checkpoint.json"), "a.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(t.TempDir(), "a.log")
+	if err := os.WriteFile(logFile, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lines, _, err := tail.Start(ctx, tail.Config{Path: logFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := <-lines
+
+	// Lines of another log must not move the position of this one.
+	for _, tt := range []struct {
+		logPath string
+		want    checkpoint.Position
+	}{{"b.log", checkpoint.Position{}}, {logFile, line.Position}} {
+		buf := checkpointBuffer{Buffer: buffer.NewMemoryBuffer(1), store: store, logPath: tt.logPath}
+		if err := buf.Write(line.Text, line.Position); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buf.Take(); err != nil {
+			t.Fatal(err)
+		}
+		if err := buf.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := store.Load(); err != nil || got != tt.want || buf.Len() != 0 {
+			t.Errorf("%s: got %+v, err=%v, Len=%d, want %+v", tt.logPath, got, err, buf.Len(), tt.want)
+		}
 	}
 }
 

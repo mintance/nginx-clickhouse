@@ -270,9 +270,6 @@ func TestDiskBufferTakeRetry(t *testing.T) {
 	if err != nil || first == nil {
 		t.Fatalf("first Take() = %v, %v; want batch", first, err)
 	}
-	if first.Retried {
-		t.Error("first Take().Retried = true, want false")
-	}
 	if err := buf.Write("c", checkpoint.Position{}); err != nil {
 		t.Fatalf("Write(c): %v", err)
 	}
@@ -286,9 +283,6 @@ func TestDiskBufferTakeRetry(t *testing.T) {
 	}
 	if second.Token != first.Token {
 		t.Errorf("second Take().Token = %q, want %q", second.Token, first.Token)
-	}
-	if !second.Retried {
-		t.Error("second Take().Retried = false, want true")
 	}
 	if buf.Len() != 3 {
 		t.Errorf("Len() = %d, want 3", buf.Len())
@@ -309,9 +303,6 @@ func TestDiskBufferTakeRetry(t *testing.T) {
 	}
 	if next.Token == first.Token {
 		t.Error("Token after Commit equals the committed token, want a new one")
-	}
-	if next.Retried {
-		t.Error("Take() after Commit Retried = true, want false")
 	}
 }
 
@@ -489,9 +480,6 @@ func TestDiskBufferWriteAfterTakeSurvivesCommitAndReopen(t *testing.T) {
 	if batch.Position != p {
 		t.Errorf("Batch.Position = %+v, want %+v", batch.Position, p)
 	}
-	if batch.Retried {
-		t.Error("Retried = true, want false")
-	}
 }
 
 func TestDiskBufferCutOffPositionedLineDropped(t *testing.T) {
@@ -593,5 +581,135 @@ func TestDiskBufferTabsAndColons(t *testing.T) {
 	}
 	if batch.Position != p {
 		t.Errorf("Batch.Position = %+v, want %+v", batch.Position, p)
+	}
+}
+
+// Saved lines must not come back if their segment can't be deleted.
+func TestDiskBufferUndeletedSegment(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can delete files in a read-only directory")
+	}
+	dir := t.TempDir()
+	b, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Write("a", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Take(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	commitErr := b.Commit()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if commitErr == nil {
+		t.Error("Commit reported no error")
+	}
+	if batch, err := b.Take(); batch != nil || err != nil || b.Len() != 0 {
+		t.Errorf("got %+v, err=%v, Len=%d, want nothing", batch, err, b.Len())
+	}
+
+	// The next Commit deletes it.
+	if err := b.Write("b", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	if batch, err := b.Take(); err != nil || batch == nil || len(batch.Lines) != 1 || batch.Lines[0] != "b" {
+		t.Fatalf("got %+v, err=%v, want line b", batch, err)
+	}
+	if err := b.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if segments, _ := b.listSegments(); len(segments) != 0 {
+		t.Errorf("segments left: %q", segments)
+	}
+}
+
+// Segment numbers can outgrow their padding.
+func TestDiskBufferSegmentOrder(t *testing.T) {
+	dir := t.TempDir()
+	for name, line := range map[string]string{"segment-999999.log": "old\n", "segment-1000000.log": "new\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(line), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Write("newest", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := b.Take()
+	if err != nil || batch == nil || strings.Join(batch.Lines, " ") != "old new newest" {
+		t.Errorf("got %+v, err=%v, want old new newest", batch, err)
+	}
+}
+
+func TestDiskBufferRemovePartialLine(t *testing.T) {
+	b, err := NewDiskBuffer(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Write("a", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.currentFile.WriteString("part"); err != nil {
+		t.Fatal(err)
+	}
+	b.removePartialLine(4)
+	if err := b.Write("b", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := b.Take()
+	if err != nil || batch == nil || strings.Join(batch.Lines, " ") != "a b" {
+		t.Errorf("got %+v, err=%v, want a b", batch, err)
+	}
+	if n := len(b.pendingSegments); n != 1 {
+		t.Errorf("got %d segments, want 1", n)
+	}
+}
+
+// A large buffer must not become one huge insert.
+func TestDiskBufferTakesPartOfLargeBuffer(t *testing.T) {
+	b, err := NewDiskBuffer(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	line := strings.Repeat("x", 1024*1024)
+	const total = 25
+	for range total {
+		if err := b.Write(line, checkpoint.Position{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, batches := 0, 0
+	for {
+		batch, err := b.Take()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batch == nil {
+			break
+		}
+		got += len(batch.Lines)
+		batches++
+		if err := b.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if b.Len() != total-got {
+			t.Fatalf("Len = %d, want %d", b.Len(), total-got)
+		}
+	}
+	if got != total || batches != 3 || b.currentBytes != 0 {
+		t.Errorf("got %d lines in %d batches, %d bytes left, want %d in 3, 0 left", got, batches, b.currentBytes, total)
 	}
 }

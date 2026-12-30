@@ -177,6 +177,10 @@ func (c *Client) SaveBatch(entries []nginx.LogEntry, token string) (rejected int
 		}
 		if token != "" {
 			settings["insert_deduplication_token"] = token
+			if c.cfg.ClickHouse.UseServerSideBatching {
+				// Off by default before ClickHouse 26.2.
+				settings["async_insert_deduplicate"] = 1
+			}
 		}
 		ctx := clickhouse.Context(context.Background(), clickhouse.WithSettings(settings))
 

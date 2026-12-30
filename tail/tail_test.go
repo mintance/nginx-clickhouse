@@ -46,7 +46,7 @@ func start(t *testing.T, cfg Config) <-chan Line {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	lines, err := Start(ctx, cfg)
+	lines, _, err := Start(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestFromEnd(t *testing.T) {
 }
 
 func TestMissingFile(t *testing.T) {
-	if _, err := Start(context.Background(), Config{Path: filepath.Join(t.TempDir(), "none.log")}); err == nil {
+	if _, _, err := Start(context.Background(), Config{Path: filepath.Join(t.TempDir(), "none.log")}); err == nil {
 		t.Error("expected an error")
 	}
 }
@@ -180,6 +180,7 @@ func TestResumeAfterRotation(t *testing.T) {
 			rename(t, path, filepath.Join(dir, rotated))
 			writeFile(t, path, "c\n")
 			writeFile(t, filepath.Join(dir, "access.log.2"), "older\n")
+			setAge(t, filepath.Join(dir, "access.log.2"), time.Hour)
 			expect(t, start(t, Config{Path: path, Resume: pos}), "b", "c")
 		})
 	}
@@ -202,4 +203,88 @@ func TestResumeFileGone(t *testing.T) {
 	pos := expect(t, start(t, Config{Path: path}), "a")
 	writeFile(t, path, "b\nc\n")
 	expect(t, start(t, Config{Path: path, Resume: pos, FromEnd: true}), "b", "c")
+}
+
+// The start position must be usable even if nothing was read.
+func TestStartPosition(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	for _, content := range []string{"", "old\n"} {
+		writeFile(t, path, content)
+		ctx, cancel := context.WithCancel(context.Background())
+		_, pos, err := Start(ctx, Config{Path: path, FromEnd: true})
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos.IsZero() || !Owns(path, pos) || Owns("/other.log", pos) {
+			t.Errorf("wrong position %+v", pos)
+		}
+		appendFile(t, path, "new\n")
+		expect(t, start(t, Config{Path: path, Resume: pos, FromEnd: true}), "new")
+	}
+}
+
+// setAge sets how long ago a file was written.
+func setAge(t *testing.T, path string, age time.Duration) {
+	t.Helper()
+	at := time.Now().Add(-age)
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSeveralRotations(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	writeFile(t, path, "a\n")
+	pos := expect(t, start(t, Config{Path: path}), "a")
+
+	for name, f := range map[string]struct {
+		content string
+		age     time.Duration
+	}{
+		"access.log.5":        {"older\n", 5 * time.Hour},
+		"access.log.4":        {"a\nb\n", 4 * time.Hour}, // the one read before
+		"access.log.3":        {"c\n", 3 * time.Hour},
+		"access.log.2":        {"d\n", 2 * time.Hour},
+		"access.log.1.gz":     {"compressed\n", time.Hour},
+		"access-api.log":      {"other log\n", 0},
+		"access-api.log.1":    {"other log\n", time.Hour},
+		"access.log.swp":      {"other file\n", 0},
+		"access.log.1.backup": {"other file\n", 0},
+		"access.log":          {"e\n", 0},
+	} {
+		writeFile(t, filepath.Join(dir, name), f.content)
+		setAge(t, filepath.Join(dir, name), f.age)
+	}
+	lines := start(t, Config{Path: path, Resume: pos})
+	expect(t, lines, "b", "c", "d", "e")
+	expectNone(t, lines)
+}
+
+// copytruncate while reading is paused: the copy has the unread lines.
+func TestCopyTruncateWhilePaused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "a\n")
+	lines := start(t, Config{Path: path})
+	expect(t, lines, "a")
+	writeFile(t, path+".1", "a\nb\n")
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, lines, "b")
+	appendFile(t, path, "c is longer than before\n")
+	expect(t, lines, "c is longer than before")
+}
+
+func TestIsRotated(t *testing.T) {
+	for name, want := range map[string]bool{
+		"access.log.1": true, "access.log.12.gz": true, "access.log-20261230": true,
+		"access-20261230.log": true, "access-2026-12-30.log.gz": true, "access.log-20261230-1798594000": true,
+		"access.log": false, "access-api.log": false, "access-2.log": false, "access.log.old": false, "accessible.log.1": false,
+	} {
+		if got := isRotated("access.log", name); got != want {
+			t.Errorf("%s: got %v, want %v", name, got, want)
+		}
+	}
 }

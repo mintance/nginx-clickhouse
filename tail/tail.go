@@ -13,6 +13,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -63,8 +65,9 @@ type tailer struct {
 }
 
 // Start opens the file and sends its lines on the returned channel until ctx is
-// done. It fails if the file can't be opened; later errors are retried.
-func Start(ctx context.Context, cfg Config) (<-chan Line, error) {
+// done. It also returns the position it starts at. It fails if the file can't be
+// opened; later errors are retried.
+func Start(ctx context.Context, cfg Config) (<-chan Line, checkpoint.Position, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = defaultPollInterval
 	}
@@ -73,10 +76,11 @@ func Start(ctx context.Context, cfg Config) (<-chan Line, error) {
 	}
 	t := &tailer{cfg: cfg, lines: make(chan Line)}
 	if err := t.open(); err != nil {
-		return nil, err
+		return nil, checkpoint.Position{}, err
 	}
+	start := t.position()
 	go t.run(ctx)
-	return t.lines, nil
+	return t.lines, start, nil
 }
 
 // open opens the file to start with and moves to the start position.
@@ -99,7 +103,7 @@ func (t *tailer) open() error {
 		return t.use(f, offset)
 	}
 
-	if matches(f, resume) {
+	if matches(f, t.cfg.Path, resume) {
 		return t.use(f, resume.Offset)
 	}
 	// The log was rotated while nothing was reading it. Finish the old file first.
@@ -144,7 +148,7 @@ func (t *tailer) run(ctx context.Context) {
 		err := t.readLines(ctx, leave)
 		if err == nil && leave {
 			var f *os.File
-			if f, err = os.Open(t.cfg.Path); err == nil {
+			if f, err = t.openNext(); err == nil {
 				if err = t.use(f, 0); err == nil {
 					rotatedAt = time.Time{}
 					continue
@@ -214,7 +218,14 @@ func (t *tailer) checkFile() (rotated bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	if current.Size() < t.offset {
+	if pos := t.position(); !matches(t.file, t.cfg.Path, pos) {
+		// logrotate's copytruncate leaves a copy, which may have unread lines.
+		if old := findRotated(t.cfg.Path, pos); old != nil {
+			if info, err := old.Stat(); err == nil && info.Size() > pos.Offset {
+				return false, t.use(old, pos.Offset)
+			}
+			old.Close()
+		}
 		logrus.WithField("path", t.file.Name()).Info("log file was truncated, reading it from its start")
 		if _, err := t.file.Seek(0, io.SeekStart); err != nil {
 			return false, err
@@ -235,7 +246,7 @@ func (t *tailer) checkFile() (rotated bool, err error) {
 func (t *tailer) position() checkpoint.Position {
 	id := t.id
 	if id == "" {
-		id = identity(t.head)
+		id = fileID(t.cfg.Path, t.head)
 		if len(t.head) == headSize {
 			t.id = id
 		}
@@ -243,53 +254,146 @@ func (t *tailer) position() checkpoint.Position {
 	return checkpoint.Position{File: id, Offset: t.offset}
 }
 
-func identity(head []byte) string {
-	sum := sha256.Sum256(head)
-	return hex.EncodeToString(sum[:8])
+// openNext opens the file that follows the current one: the oldest rotated file
+// written after it, or the one at the path. There can be rotated files in
+// between if reading was paused or stopped for long.
+func (t *tailer) openNext() (*os.File, error) {
+	current, err := t.file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	atPath, err := os.Stat(t.cfg.Path)
+	if err != nil {
+		return nil, err
+	}
+
+	var next os.FileInfo
+	pos := t.position()
+	for _, e := range siblings(t.cfg.Path) {
+		info, err := e.Info()
+		if err != nil || !isRotated(filepath.Base(t.cfg.Path), e.Name()) || !info.ModTime().After(current.ModTime()) ||
+			os.SameFile(info, current) || os.SameFile(info, atPath) {
+			continue
+		}
+		if isCompressed(e.Name()) {
+			logrus.WithField("path", e.Name()).Warn("skipping a compressed log file that may have unread lines, import it with -stdin")
+			continue
+		}
+		if next != nil && !info.ModTime().Before(next.ModTime()) {
+			continue
+		}
+		if f, err := os.Open(t.sibling(e.Name())); err == nil {
+			if pos.Offset == 0 || !matches(f, t.cfg.Path, pos) { // not a copy of the current file
+				next = info
+			}
+			f.Close()
+		}
+	}
+	if next == nil {
+		return os.Open(t.cfg.Path)
+	}
+	logrus.WithField("path", next.Name()).Info("reading a rotated log file")
+	return os.Open(t.sibling(next.Name()))
+}
+
+func (t *tailer) sibling(name string) string {
+	return filepath.Join(filepath.Dir(t.cfg.Path), name)
+}
+
+// fileID identifies a file of the log at path by the first bytes of its content.
+func fileID(path string, head []byte) string {
+	content := sha256.Sum256(head)
+	return logID(path) + "-" + hex.EncodeToString(content[:8])
+}
+
+func logID(path string) string {
+	sum := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(sum[:4])
+}
+
+// Owns reports whether pos is a position in the log at path, including its
+// rotated files.
+func Owns(path string, pos checkpoint.Position) bool {
+	return strings.HasPrefix(pos.File, logID(path)+"-")
 }
 
 // readHead returns the bytes that identify a file read up to offset.
 func readHead(f *os.File, offset int64) ([]byte, error) {
 	head := make([]byte, min(offset, headSize))
-	if _, err := f.ReadAt(head, 0); err != nil && !(errors.Is(err, io.EOF) && len(head) == 0) {
+	if len(head) == 0 {
+		return head, nil
+	}
+	if _, err := f.ReadAt(head, 0); err != nil {
 		return nil, err
 	}
 	return head, nil
 }
 
-// matches reports whether pos is a position in f.
-func matches(f *os.File, pos checkpoint.Position) bool {
+// matches reports whether pos is a position in f, a file of the log at path.
+func matches(f *os.File, path string, pos checkpoint.Position) bool {
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || pos.Offset <= 0 || info.Size() < pos.Offset {
+	if err != nil || info.Size() < pos.Offset {
 		return false
 	}
 	head, err := readHead(f, pos.Offset)
-	return err == nil && identity(head) == pos.File
+	return err == nil && fileID(path, head) == pos.File
 }
 
-// findRotated looks next to path for the file that pos belongs to. It covers
-// names such as access.log.1 and access-20261230.log. It returns nil if there is
-// none, for example because the file was compressed.
-func findRotated(path string, pos checkpoint.Position) *os.File {
-	base := filepath.Base(path)
-	prefix := strings.TrimSuffix(base, filepath.Ext(base))
+// siblings lists the other regular files next to path whose names start like it.
+// Opening something else, like a named pipe, could block.
+func siblings(path string) []os.DirEntry {
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
 		return nil
 	}
-	for _, e := range entries {
-		// Opening something like a named pipe could block.
-		if e.Name() == base || !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), prefix) {
-			continue
-		}
+	base := filepath.Base(path)
+	prefix := strings.TrimSuffix(base, filepath.Ext(base))
+	return slices.DeleteFunc(entries, func(e os.DirEntry) bool {
+		return e.Name() == base || !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), prefix)
+	})
+}
+
+// findRotated returns the file next to path that pos belongs to, or nil if there
+// is none, for example because it was compressed. The content decides, so any
+// name that starts like the log will do.
+func findRotated(path string, pos checkpoint.Position) *os.File {
+	for _, e := range siblings(path) {
 		f, err := os.Open(filepath.Join(filepath.Dir(path), e.Name()))
 		if err != nil {
 			continue
 		}
-		if matches(f, pos) {
+		if matches(f, path, pos) {
 			return f
 		}
 		f.Close()
 	}
 	return nil
+}
+
+var (
+	// rotatedSuffix matches what follows the log name, as in access.log.1.
+	rotatedSuffix = regexp.MustCompile(`^[.-]\d[\d_-]*$`)
+	// rotatedDate matches what stands before the extension, as in
+	// access-20261230.log. It needs a date: access-2.log may be another log.
+	rotatedDate = regexp.MustCompile(`^[.-]\d{4}[_-]?\d{2}[\d_-]*$`)
+	compressed  = []string{".gz", ".bz2", ".xz", ".zst"}
+)
+
+func isCompressed(name string) bool {
+	return slices.Contains(compressed, filepath.Ext(name))
+}
+
+// isRotated reports whether name is a rotated file of the log named base. It is
+// strict, because the directory can hold other logs, such as access-api.log.
+func isRotated(base, name string) bool {
+	if isCompressed(name) {
+		name = strings.TrimSuffix(name, filepath.Ext(name))
+	}
+	if suffix, ok := strings.CutPrefix(name, base); ok {
+		return rotatedSuffix.MatchString(suffix)
+	}
+	ext := filepath.Ext(base)
+	rest, ok := strings.CutPrefix(name, strings.TrimSuffix(base, ext))
+	date, ok2 := strings.CutSuffix(rest, ext)
+	return ok && ok2 && rotatedDate.MatchString(date)
 }

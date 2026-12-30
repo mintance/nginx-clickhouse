@@ -46,7 +46,7 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 - A disk buffer directory belongs to one process. To import while the service runs, set `BUFFER_TYPE=memory` or another `BUFFER_DISK_PATH`.
 - Before v1.0.23 the exit code was always 0, there was no summary, and an import stopped with `metrics server failed` if the service ran on the same host.
 - In tail mode the read position is saved after each batch (`settings.checkpoint_path`; with a disk buffer it defaults to `<disk_path>/checkpoint.json`) and a restart continues there. Without a checkpoint (memory buffer and no `checkpoint_path`), a restart reads the file from the start, which duplicates rows; `seek_from_end: true` avoids that but skips lines written while it was down. `seek_from_end` only matters when there is no saved position. `-once` and `-stdin` don't use the checkpoint. Before v1.0.24 there was no checkpoint.
-- After rotation while the service was down, it finds the old file next to the log by content (e.g. `access.log.1`) and finishes it before the current file. Compressed files are not searched (use logrotate `delaycompress`), and if the log rotated more than once while down, the files in between are skipped; import them with `-once`.
+- After rotation while the service was down, it finds the old file next to the log by content (e.g. `access.log.1`) and finishes it before the current file. Files in between are read too, if they have names like `access.log.1` or `access-20261230.log`. Compressed ones are skipped with a warning: use logrotate `delaycompress`, and import them with `-stdin`.
 
 ## Rows are missing
 

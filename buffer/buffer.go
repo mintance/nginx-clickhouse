@@ -21,8 +21,6 @@ type Batch struct {
 	// Token identifies the batch. It stays the same when the batch is taken
 	// again, so that ClickHouse can recognize a repeated insert.
 	Token string
-	// Retried is set if the batch was taken before and not committed.
-	Retried bool
 }
 
 // Buffer stores log lines between flushes. Implementations must be safe
@@ -31,8 +29,8 @@ type Buffer interface {
 	// Write appends a single log line to the buffer. pos is zero if the line has
 	// no position in a log file.
 	Write(line string, pos checkpoint.Position) error
-	// Take returns the buffered lines, or nil if there are none. They stay in the
-	// buffer until Commit. Without a Commit, the next Take returns the same batch,
+	// Take returns the oldest buffered lines, or nil if there are none. A large
+	// buffer takes several batches. The lines stay in the buffer until Commit. Without a Commit, the next Take returns the same batch,
 	// without the lines written since.
 	Take() (*Batch, error)
 	// Commit removes the batch returned by the last Take.
@@ -44,13 +42,6 @@ type Buffer interface {
 
 func newBatch(lines []string, pos checkpoint.Position) *Batch {
 	return &Batch{Lines: lines, Position: pos, Token: rand.Text()}
-}
-
-// again returns a copy of b marked as retried.
-func (b *Batch) again() *Batch {
-	c := *b
-	c.Retried = true
-	return &c
 }
 
 // MemoryBuffer holds log lines in memory. Lines are lost on crash.
@@ -90,7 +81,7 @@ func (b *MemoryBuffer) Take() (*Batch, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.pending != nil {
-		return b.pending.again(), nil
+		return b.pending, nil
 	}
 	if len(b.lines) == 0 {
 		return nil, nil

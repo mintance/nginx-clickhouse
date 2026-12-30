@@ -1,11 +1,13 @@
 package buffer
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +44,7 @@ type DiskBuffer struct {
 	pending         *Batch
 	pendingSegments []string
 	pendingBytes    int64
+	undeleted       []string // saved segments that could not be deleted
 }
 
 // NewDiskBuffer creates a disk-backed buffer that writes segment files under
@@ -127,12 +130,7 @@ func (b *DiskBuffer) Write(line string, pos checkpoint.Position) error {
 
 	n, err := b.currentFile.Write(data)
 	if err != nil {
-		// Don't append to a partial line: continue in a new segment.
-		if info, statErr := b.currentFile.Stat(); statErr == nil && n > 0 {
-			_ = b.currentFile.Truncate(info.Size() - int64(n))
-		}
-		b.currentFile.Close()
-		b.currentFile = nil
+		b.removePartialLine(int64(n))
 		return fmt.Errorf("writing to segment: %w", err)
 	}
 	b.currentBytes += int64(n)
@@ -143,14 +141,32 @@ func (b *DiskBuffer) Write(line string, pos checkpoint.Position) error {
 	return nil
 }
 
-// Take implements Buffer. The segment files are kept until Commit, so the lines
+// removePartialLine removes the n bytes of a failed write from the current
+// segment. If that fails too, the next line goes to a new segment. The caller
+// must hold b.mu.
+func (b *DiskBuffer) removePartialLine(n int64) {
+	if n == 0 {
+		return
+	}
+	end, err := b.currentFile.Seek(-n, io.SeekCurrent)
+	if err == nil {
+		err = b.currentFile.Truncate(end)
+	}
+	if err != nil {
+		b.currentFile.Close()
+		b.currentFile = nil
+	}
+}
+
+// Take implements Buffer. A batch has at least one segment, and more only up to
+// the size of a full one, so that a large buffer isn't loaded at once. The segment files are kept until Commit, so the lines
 // survive a crash while they are being saved.
 func (b *DiskBuffer) Take() (*Batch, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if b.pending != nil {
-		return b.pending.again(), nil
+		return b.pending, nil
 	}
 
 	// Close the current segment, so that later lines go to a new one.
@@ -166,11 +182,25 @@ func (b *DiskBuffer) Take() (*Batch, error) {
 
 	var lines []string
 	var pos checkpoint.Position
+	var taken []string
+	var takenBytes int64
 	for _, seg := range segments {
+		if slices.Contains(b.undeleted, seg) {
+			continue
+		}
+		info, err := os.Stat(seg)
+		if err != nil {
+			return nil, fmt.Errorf("reading segment: %w", err)
+		}
+		if len(lines) > 0 && takenBytes+info.Size() > maxSegmentBytes {
+			break
+		}
 		segLines, last, err := readSegment(seg)
 		if err != nil {
 			return nil, fmt.Errorf("reading segment: %w", err)
 		}
+		taken = append(taken, seg)
+		takenBytes += info.Size()
 		lines = append(lines, segLines...)
 		if !last.IsZero() {
 			pos = last
@@ -181,8 +211,8 @@ func (b *DiskBuffer) Take() (*Batch, error) {
 	}
 
 	b.pending = newBatch(lines, pos)
-	b.pendingSegments = segments
-	b.pendingBytes = b.currentBytes
+	b.pendingSegments = taken
+	b.pendingBytes = takenBytes
 	return b.pending, nil
 }
 
@@ -195,11 +225,14 @@ func (b *DiskBuffer) Commit() error {
 		return nil
 	}
 	var errs []error
-	for _, seg := range b.pendingSegments {
+	var undeleted []string
+	for _, seg := range append(b.undeleted, b.pendingSegments...) {
 		if err := os.Remove(seg); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
+			undeleted = append(undeleted, seg)
 		}
 	}
+	b.undeleted = undeleted
 	b.lineCount -= len(b.pending.Lines)
 	b.currentBytes -= b.pendingBytes
 	b.pending, b.pendingSegments, b.pendingBytes = nil, nil, 0
@@ -304,7 +337,7 @@ func (b *DiskBuffer) openSegment() error {
 	}
 
 	name := filepath.Join(b.dir, segmentName(b.segmentCounter))
-	f, err := os.Create(name)
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return err
 	}
@@ -334,7 +367,10 @@ func (b *DiskBuffer) listSegments() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(matches)
+	// By number: the shorter name first, because numbers can outgrow the padding.
+	slices.SortFunc(matches, func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(a), len(b)), cmp.Compare(a, b))
+	})
 	// Filter to only files that match the expected naming pattern.
 	var segments []string
 	for _, m := range matches {

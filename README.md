@@ -432,7 +432,7 @@ The directory must be writable and persistent (use a volume in Docker or Kuberne
 
 While running, nginx-clickhouse follows the log file through rotation and truncation. If the log was rotated while the service was down, it looks next to the log for the old file by content (names such as `access.log.1` or `access-20261230.log`), finishes it, then reads the current file.
 
-Compressed files are not searched; use logrotate `delaycompress`. If the log was rotated more than once while the service was down, the files in between are not read; import them with `-once`.
+If the log was rotated several times while the service was down or reading was paused, the files in between are read too, oldest first. They need names like `access.log.1` or `access-20261230.log`. Compressed files are skipped with a warning; use logrotate `delaycompress`, and import what was skipped with `-stdin`.
 
 ### Circuit Breaker
 
