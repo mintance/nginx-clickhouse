@@ -90,7 +90,7 @@ Read an entire log file from start to end, flush all entries, and exit. Useful f
 
 The file is processed through the normal buffer/flush pipeline, so large files are handled in chunks without loading everything into memory.
 
-When it ends, it logs `import finished` with the number of saved, rejected, unparseable, filtered and unsaved lines. Lines that a previous run left in the disk buffer are saved first and not counted. The exit code is 1 if lines could not be saved, the import was stopped before the end of the input, or no line was usable. A few rejected or unparseable lines among good ones don't change the exit code, because importing the file again would add the good lines twice.
+When it ends, it logs `import finished` with the number of saved, rejected, unparseable, filtered and unsaved lines. Lines that a previous run left in the disk buffer are saved first and not counted. If ClickHouse is down at that moment, they are counted after all, and `recovered` says how many there are. The exit code is 1 if lines could not be saved, the import was stopped before the end of the input, or no line was usable. A few rejected or unparseable lines among good ones don't change the exit code, because importing the file again would add the good lines twice.
 
 You can run an import while the service is running on the same host. The import then has no `/metrics` endpoint, because the port is in use. If the service uses a [disk buffer](#disk-buffer), give the import its own.
 
@@ -391,7 +391,7 @@ When enabled, log lines are written to append-only segment files on disk. If the
 
 Segment files are rotated at 10MB and deleted after successful flush.
 
-Only one process can use a buffer directory at a time; a second one stops with an error. For an import next to a running service, set `BUFFER_TYPE=memory` or another `BUFFER_DISK_PATH`.
+Only one process can use a buffer directory at a time; a second one stops with an error. On Kubernetes, use the `Recreate` strategy, because a rolling update starts the new pod before the old one stops. For an import next to a running service, set `BUFFER_TYPE=memory` or another `BUFFER_DISK_PATH`.
 
 ### Circuit Breaker
 
@@ -627,7 +627,7 @@ Output:
 All checks passed.
 ```
 
-Validates: config syntax, unknown or misspelled config keys (the service itself only logs a warning for them), log file existence, ClickHouse connectivity, database/table existence, and column mapping against the actual table schema. Exits with code 1 if any check fails.
+Validates: config syntax, unknown or repeated config keys (the service itself only logs a warning for them), log file existence, ClickHouse connectivity, database/table existence, and column mapping against the actual table schema. Exits with code 1 if any check fails.
 
 ## Parse Preview (`-parse`)
 

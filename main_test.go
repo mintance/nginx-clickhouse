@@ -137,6 +137,8 @@ func TestImportOK(t *testing.T) {
 		{"lines left in the buffer", lineTotals{saved: 1}, 1, false},
 		{"lines dropped", lineTotals{saved: 1, dropped: 1}, 0, false},
 		{"input ended early", lineTotals{saved: 1, readErrors: 1}, 0, false},
+		{"only recovered lines saved", lineTotals{saved: 3, parseErrors: 1, recovered: 3}, 0, false},
+		{"recovered and own lines saved", lineTotals{saved: 4, parseErrors: 1, recovered: 3}, 0, true},
 		{"buffer unreadable", lineTotals{saved: 1, bufferFailed: true}, 0, false},
 	}
 	for _, tt := range tests {

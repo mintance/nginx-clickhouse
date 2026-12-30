@@ -54,6 +54,7 @@ type lineTotals struct {
 	saved, rejected, parseErrors, filtered int
 	dropped                                int  // lost because the buffer was full or failing
 	readErrors                             int  // the input ended early
+	recovered                              int  // lines of a previous run that are counted here too
 	bufferFailed                           bool // the last read of the buffer failed
 }
 
@@ -64,7 +65,7 @@ func (t lineTotals) importOK(buffered int) bool {
 	if t.bufferFailed || buffered+t.dropped+t.readErrors > 0 {
 		return false
 	}
-	return t.saved+t.filtered > 0 || t.rejected+t.parseErrors == 0
+	return t.saved+t.filtered > t.recovered || t.rejected+t.parseErrors == 0
 }
 
 func init() {
@@ -265,8 +266,6 @@ func main() {
 	// Priority: -stdin > -once > tail (continuous).
 	lines := openLineSource(cfg)
 
-	go flushLoop(cfg, buf, parser, client, cb, filterChain)
-
 	stop := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
@@ -283,8 +282,13 @@ func main() {
 		flush(buf, parser, client, cb, filterChain)
 		flushMu.Lock()
 		totals.saved, totals.rejected, totals.parseErrors, totals.filtered = 0, 0, 0, 0
+		// If they could not be saved now, a later flush counts them.
+		totals.recovered = buf.Len()
 		flushMu.Unlock()
 	}
+
+	// Started after the replay, so that it can't take the recovered lines first.
+	go flushLoop(cfg, buf, parser, client, cb, filterChain)
 
 	// Read until the input ends or a signal arrives. In tail mode the input
 	// never ends. Reading must stop before the last flush, or lines that arrive
@@ -329,13 +333,17 @@ func main() {
 	exitCode := 0
 	if onceMode || stdinMode {
 		buffered := buf.Len()
-		logrus.WithFields(logrus.Fields{
+		fields := logrus.Fields{
 			"saved":        totals.saved,
 			"rejected":     totals.rejected,
 			"parse_errors": totals.parseErrors,
 			"filtered":     totals.filtered,
 			"unsaved":      buffered + totals.dropped,
-		}).Info("import finished")
+		}
+		if totals.recovered > 0 {
+			fields["recovered"] = totals.recovered
+		}
+		logrus.WithFields(fields).Info("import finished")
 		if !totals.importOK(buffered) {
 			exitCode = 1
 		}

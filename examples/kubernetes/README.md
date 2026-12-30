@@ -61,4 +61,4 @@ For Prometheus Operator, create a [ServiceMonitor](https://prometheus-operator.d
 - **Resources**: Uncomment and adjust `resources` blocks in the Deployment/DaemonSet.
 - **Node selection**: Uncomment `nodeSelector` and `tolerations` in the DaemonSet.
 - **TLS**: Add TLS env vars to the container spec (see main [README](../../README.md#tls--secure-connections)).
-- **Disk buffer**: Add a `PersistentVolumeClaim` volume and set `BUFFER_TYPE=disk` + `BUFFER_DISK_PATH`.
+- **Disk buffer**: Add a `PersistentVolumeClaim` volume and set `BUFFER_TYPE=disk` + `BUFFER_DISK_PATH`. Also set `strategy: {type: Recreate}` on the Deployment. Only one pod can use the buffer at a time, so a rolling update would never finish.

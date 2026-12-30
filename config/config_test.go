@@ -105,6 +105,17 @@ func TestReadReportsUnknownConfigKey(t *testing.T) {
 	}
 }
 
+func TestReadReportsRepeatedKey(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(tmpFile, []byte("clickhouse:\n  columns:\n    Status: status\n    Status: upstream_status\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	configPath = tmpFile
+	if cfg := Read(); len(cfg.Problems) != 1 || !strings.Contains(cfg.Problems[0], "Status") {
+		t.Errorf("Problems = %v, want the repeated Status key", cfg.Problems)
+	}
+}
+
 func TestReadAllowsMergeOverride(t *testing.T) {
 	tmpFile := filepath.Join(t.TempDir(), "config.yml")
 	yml := `clickhouse:
