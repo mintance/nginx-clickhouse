@@ -42,10 +42,9 @@ func ParseField(key, value string) any {
 }
 
 // ConvertField converts a raw NGINX log field value to the appropriate Go type
-// based on the field name. Time fields are reformatted to the ClickHouse
-// DateTime layout, integer fields are converted to int64, and float fields to
-// float64. Numeric fields without a value ("-" or empty) are nil. Unknown
-// fields are returned as strings.
+// based on the field name. Time fields are parsed as time.Time values, integer
+// fields are converted to int64, and float fields to float64. Numeric fields
+// without a value ("-" or empty) are nil. Unknown fields are returned as strings.
 func ConvertField(key, value string) (any, error) {
 	switch key {
 	case "time_local":
@@ -53,7 +52,14 @@ func ConvertField(key, value string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return t.Format(config.CHTimeLayout), nil
+		return t, nil
+
+	case "time_iso8601":
+		t, err := time.Parse(time.RFC3339, value)
+		if err != nil {
+			return nil, err
+		}
+		return t, nil
 
 	case "bytes_sent", "connections_waiting", "connections_active",
 		"status", "connection", "request_length", "body_bytes_sent":

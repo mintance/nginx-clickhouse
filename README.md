@@ -69,7 +69,7 @@ make docker
 
 ## How It Works
 
-1. On startup, replays any unprocessed disk buffer segments from a previous crash (if disk buffer enabled)
+1. On startup, saves any lines left in the disk buffer by a previous run (if disk buffer enabled)
 2. Tails the NGINX access log file specified in configuration
 3. Buffers incoming log lines in memory or on disk (up to `max_buffer_size`)
 4. On a configurable interval (or when the buffer is full), parses the buffered lines using the NGINX log format
@@ -90,6 +90,10 @@ Read an entire log file from start to end, flush all entries, and exit. Useful f
 
 The file is processed through the normal buffer/flush pipeline, so large files are handled in chunks without loading everything into memory.
 
+When it ends, it logs `import finished` with the number of saved, rejected, unparseable, filtered and unsaved lines. Lines that a previous run left in the disk buffer are saved first and not counted. If ClickHouse is down at that moment, they are counted after all, and `recovered` says how many there are. The exit code is 1 if lines could not be saved, the import was stopped before the end of the input, or no line was usable. A few rejected or unparseable lines among good ones don't change the exit code, because importing the file again would add the good lines twice.
+
+You can run an import while the service is running on the same host. The import then has no `/metrics` endpoint, because the port is in use. If the service uses a [disk buffer](#disk-buffer), give the import its own.
+
 ### Stdin (`-stdin`)
 
 Read log lines from standard input instead of a file. Supports both piped input and continuous streaming.
@@ -102,7 +106,7 @@ zcat /var/log/nginx/access.log.1.gz | ./nginx-clickhouse -stdin -config_path=con
 journalctl -f -u nginx --output cat | ./nginx-clickhouse -stdin
 ```
 
-When stdin reaches EOF (pipe closed), the remaining buffer is flushed and the process exits. SIGTERM/SIGINT still work for early termination.
+When stdin reaches EOF (pipe closed), the remaining buffer is flushed and the process exits, with the same summary and exit code as `-once`. SIGTERM/SIGINT still work for early termination, and count as a normal end.
 
 > **Note:** `-stdin` only replaces the log file source. All other configuration (ClickHouse connection, column mapping, log format) is still loaded from the config file.
 
@@ -301,7 +305,7 @@ TTL TimeLocal + INTERVAL 180 DAY                          -- adjust retention as
 SETTINGS ttl_only_drop_parts = 1;                         -- drop whole parts, not row-by-row
 ```
 
-Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
+Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. `$time_local` and `$time_iso8601` keep their UTC offset, so times are right even if NGINX, nginx-clickhouse and ClickHouse use different time zones; ClickHouse shows them in the column's or the server's time zone. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
 
 ## Prometheus Metrics
 
@@ -386,6 +390,8 @@ settings:
 When enabled, log lines are written to append-only segment files on disk. If the process crashes, unprocessed segments are automatically replayed on restart. This provides at-least-once delivery.
 
 Segment files are rotated at 10MB and deleted after successful flush.
+
+Only one process can use a buffer directory at a time; a second one stops with an error. On Kubernetes, use the `Recreate` strategy, because a rolling update starts the new pod before the old one stops. For an import next to a running service, set `BUFFER_TYPE=memory` or another `BUFFER_DISK_PATH`.
 
 ### Circuit Breaker
 
@@ -621,7 +627,7 @@ Output:
 All checks passed.
 ```
 
-Validates: config syntax, log file existence, ClickHouse connectivity, database/table existence, and column mapping against the actual table schema. Exits with code 1 if any check fails.
+Validates: config syntax, unknown or repeated config keys (the service itself only logs a warning for them), log file existence, ClickHouse connectivity, database/table existence, and column mapping against the actual table schema. Exits with code 1 if any check fails.
 
 ## Parse Preview (`-parse`)
 
@@ -636,7 +642,7 @@ Output (one line per log entry, formatted here for readability):
 {
   "line": 1,
   "fields": {"remote_addr": "66.249.66.1", "request": "GET /health HTTP/1.1", "status": "200", "request_time": "0.001", "...": "..."},
-  "columns": {"RemoteAddr": "66.249.66.1", "Status": 200, "StatusClass": "2xx", "IsBot": "1", "BotName": "Googlebot", "TimeLocal": "2026-11-03 10:00:00", "Upstream": null},
+  "columns": {"RemoteAddr": "66.249.66.1", "Status": 200, "StatusClass": "2xx", "IsBot": "1", "BotName": "Googlebot", "TimeLocal": "2026-11-03T10:00:00Z", "Upstream": null},
   "missing": ["upstream_response_time"],
   "filter": {"kept": false, "rule": 0, "expr": "request contains \"/health\""}
 }

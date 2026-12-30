@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -181,4 +182,48 @@ func TestDiskBufferMaxBytes(t *testing.T) {
 		// The buffer should not have written beyond maxBytes.
 		t.Errorf("total disk usage = %d, exceeds maxBytes = 100", totalSize)
 	}
+}
+
+func TestDiskBufferLongLine(t *testing.T) {
+	dir := t.TempDir()
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{strings.Repeat("x", 2<<20), "short"}
+	for _, line := range want {
+		if err := buf.Write(line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf.Close()
+
+	buf, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	if n := buf.Len(); n != 2 {
+		t.Errorf("Len() = %d after reopening, want 2", n)
+	}
+	if got, err := buf.ReadAll(); err != nil || !slices.Equal(got, want) {
+		t.Errorf("ReadAll: %d lines, err=%v, want the 2 lines written", len(got), err)
+	}
+}
+
+func TestDiskBufferInUse(t *testing.T) {
+	dir := t.TempDir()
+	first, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDiskBuffer(dir, 0); !errors.Is(err, ErrBufferInUse) {
+		t.Errorf("second buffer: err=%v, want ErrBufferInUse", err)
+	}
+	first.Close()
+	second, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatalf("after Close: %v", err)
+	}
+	second.Close()
 }

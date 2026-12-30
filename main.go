@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -38,6 +39,34 @@ var (
 	stdinMode bool
 	parseMode bool
 )
+
+// flushMu lets only one flush run at a time and guards totals. Without it, a
+// shutdown could find the buffer empty and exit while another flush still holds
+// the lines.
+var (
+	flushMu sync.Mutex
+	totals  lineTotals
+)
+
+// lineTotals counts what happened to the lines read. Lines of a failed save go
+// back to the buffer, so they are not counted until a later flush settles them.
+type lineTotals struct {
+	saved, rejected, parseErrors, filtered int
+	dropped                                int  // lost because the buffer was full or failing
+	readErrors                             int  // the input ended early
+	recovered                              int  // lines of a previous run that are counted here too
+	bufferFailed                           bool // the last read of the buffer failed
+}
+
+// importOK reports whether an import worked, given the lines left in the
+// buffer. Some rejected or unparseable lines among good ones are fine: a retry
+// would import the good ones twice.
+func (t lineTotals) importOK(buffered int) bool {
+	if t.bufferFailed || buffered+t.dropped+t.readErrors > 0 {
+		return false
+	}
+	return t.saved+t.filtered > t.recovered || t.rejected+t.parseErrors == 0
+}
 
 func init() {
 	flag.BoolVar(&checkMode, "check", false, "Validate config and ClickHouse connectivity, then exit.")
@@ -168,6 +197,11 @@ func main() {
 		return
 	}
 
+	// Without columns, nothing is inserted, but every line would count as saved.
+	if len(cfg.ClickHouse.Columns) == 0 {
+		logrus.Fatal("no columns configured: clickhouse.columns is empty")
+	}
+
 	// Create buffer based on config.
 	var buf buffer.Buffer
 	switch cfg.Settings.Buffer.Type {
@@ -181,37 +215,6 @@ func main() {
 	default:
 		buf = buffer.NewMemoryBuffer(cfg.Settings.MaxBufferSize)
 		logrus.Info("using memory buffer")
-	}
-
-	// Replay any lines from a previous session (crash recovery).
-	if recovered, err := buf.Replay(); err != nil {
-		logrus.WithError(err).Error("buffer replay failed")
-	} else if len(recovered) > 0 {
-		logrus.WithField("lines", len(recovered)).Info("replaying recovered log lines")
-		var entries []nginx.LogEntry
-		if parser != nil {
-			entries = nginx.ParseLogs(parser, recovered)
-		} else {
-			entries = nginx.ParseJSONLogs(recovered)
-		}
-		if filterChain != nil {
-			entries = filterChain.Apply(entries)
-		}
-		rejected, err := client.Save(entries)
-		if rejected > 0 {
-			linesNotProcessed.Add(float64(rejected))
-		}
-		if err != nil {
-			logrus.WithError(err).Error("failed to save recovered lines")
-		} else {
-			saved := len(entries) - rejected
-			linesProcessed.Add(float64(saved))
-			fields := logrus.Fields{"entries": saved}
-			if rejected > 0 {
-				fields["rejected"] = rejected
-			}
-			logrus.WithFields(fields).Info("saved log entries")
-		}
 	}
 
 	// Create circuit breaker if enabled.
@@ -232,9 +235,18 @@ func main() {
 		}).Info("circuit breaker enabled")
 	}
 
-	go func() {
-		http.Handle("/metrics", promhttp.Handler())
-		http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	// Bind before serving so a port conflict is handled by the active mode.
+	listener, err := net.Listen("tcp", ":2112")
+	if err != nil {
+		if onceMode || stdinMode {
+			logrus.WithError(err).Warn("metrics server unavailable")
+		} else {
+			logrus.WithError(err).Fatal("metrics server failed")
+		}
+	} else {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", promhttp.Handler())
+		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 			if client.Healthy() {
 				w.WriteHeader(http.StatusOK)
 				w.Write([]byte("ok"))
@@ -243,57 +255,105 @@ func main() {
 				w.Write([]byte("clickhouse unreachable"))
 			}
 		})
-		if err := http.ListenAndServe(":2112", nil); err != nil {
-			logrus.Fatal("metrics server failed: ", err)
-		}
-	}()
+		go func() {
+			if err := http.Serve(listener, mux); err != nil {
+				logrus.WithError(err).Error("metrics server failed")
+			}
+		}()
+	}
 
 	// Determine the line source based on flags.
 	// Priority: -stdin > -once > tail (continuous).
 	lines := openLineSource(cfg)
 
-	go flushLoop(cfg, buf, parser, client, cb, filterChain)
-
-	// Guard against concurrent shutdown from signal + EOF.
-	var shutdownOnce sync.Once
-	doShutdown := func() {
-		shutdownOnce.Do(func() {
-			flush(buf, parser, client, cb, filterChain)
-			client.Close()
-			if closer, ok := buf.(io.Closer); ok {
-				closer.Close()
-			}
-			logrus.Info("shutdown complete")
-			os.Exit(0)
-		})
-	}
-
+	stop := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
-
 	go func() {
 		sig := <-sigCh
 		logrus.WithField("signal", sig.String()).Info("received shutdown signal")
-		doShutdown()
+		close(stop)
 	}()
 
-	for line := range lines {
-		linesRead.Inc()
-		line = strings.TrimSpace(line)
-		if err := buf.Write(line); err != nil {
-			logrus.WithError(err).Warn("buffer write failed, line dropped")
-			linesNotProcessed.Inc()
-			continue
-		}
-		bufferSize.Set(float64(buf.Len()))
-		if buf.Len() >= cfg.Settings.MaxBufferSize {
-			flush(buf, parser, client, cb, filterChain)
+	// Lines left in the disk buffer by a previous run. They don't count for
+	// this import: they would hide that none of its own lines were usable.
+	if recovered := buf.Len(); recovered > 0 {
+		logrus.WithField("lines", recovered).Info("replaying recovered log lines")
+		flush(buf, parser, client, cb, filterChain)
+		flushMu.Lock()
+		totals.saved, totals.rejected, totals.parseErrors, totals.filtered = 0, 0, 0, 0
+		// If they could not be saved now, a later flush counts them.
+		totals.recovered = buf.Len()
+		flushMu.Unlock()
+	}
+
+	// Started after the replay, so that it can't take the recovered lines first.
+	go flushLoop(cfg, buf, parser, client, cb, filterChain)
+
+	// Read until the input ends or a signal arrives. In tail mode the input
+	// never ends. Reading must stop before the last flush, or lines that arrive
+	// during that flush would be lost.
+	for reading := true; reading; {
+		select {
+		case <-stop:
+			reading = false
+			if onceMode && !stdinMode {
+				// The rest of the file was not read. Stopping -stdin is normal:
+				// it can be an endless stream.
+				flushMu.Lock()
+				totals.readErrors++
+				flushMu.Unlock()
+			}
+		case line, ok := <-lines:
+			if !ok {
+				reading = false
+				break
+			}
+			linesRead.Inc()
+			line = strings.TrimSpace(line)
+			if err := buf.Write(line); err != nil {
+				logrus.WithError(err).Warn("buffer write failed, line dropped")
+				linesNotProcessed.Inc()
+				flushMu.Lock()
+				totals.dropped++
+				flushMu.Unlock()
+				continue
+			}
+			bufferSize.Set(float64(buf.Len()))
+			if buf.Len() >= cfg.Settings.MaxBufferSize {
+				flush(buf, parser, client, cb, filterChain)
+			}
 		}
 	}
 
-	// Line source closed (EOF in -once or -stdin mode).
-	// In tail mode this is unreachable since follower never closes.
-	doShutdown()
+	// Held until the process exits, so that the periodic flush can't take lines
+	// out of the buffer after this one.
+	flushMu.Lock()
+	flushLocked(buf, parser, client, cb, filterChain)
+	exitCode := 0
+	if onceMode || stdinMode {
+		buffered := buf.Len()
+		fields := logrus.Fields{
+			"saved":        totals.saved,
+			"rejected":     totals.rejected,
+			"parse_errors": totals.parseErrors,
+			"filtered":     totals.filtered,
+			"unsaved":      buffered + totals.dropped,
+		}
+		if totals.recovered > 0 {
+			fields["recovered"] = totals.recovered
+		}
+		logrus.WithFields(fields).Info("import finished")
+		if !totals.importOK(buffered) {
+			exitCode = 1
+		}
+	}
+	client.Close()
+	if closer, ok := buf.(io.Closer); ok {
+		closer.Close()
+	}
+	logrus.Info("shutdown complete")
+	os.Exit(exitCode)
 }
 
 // openLineSource returns a channel of log lines based on the active input mode.
@@ -358,6 +418,9 @@ func scanLines(r io.Reader) <-chan string {
 		}
 		if err := scanner.Err(); err != nil {
 			logrus.WithError(err).Error("error reading input")
+			flushMu.Lock()
+			totals.readErrors++
+			flushMu.Unlock()
 		}
 	}()
 	return ch
@@ -374,6 +437,13 @@ func flushLoop(cfg *configParser.Config, buf buffer.Buffer, parser *nginx.Parser
 
 // flush drains the log buffer and saves entries to ClickHouse.
 func flush(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, cb *circuitbreaker.CircuitBreaker, fc *filter.Chain) {
+	flushMu.Lock()
+	defer flushMu.Unlock()
+	flushLocked(buf, parser, client, cb, fc)
+}
+
+// flushLocked is flush for callers that hold flushMu.
+func flushLocked(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, cb *circuitbreaker.CircuitBreaker, fc *filter.Chain) {
 	// Circuit breaker check BEFORE draining the buffer to avoid data loss.
 	if cb != nil && !cb.Allow() {
 		logrus.Warn("circuit breaker open, skipping flush")
@@ -382,6 +452,7 @@ func flush(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, c
 	}
 
 	lines, err := buf.ReadAll()
+	totals.bufferFailed = err != nil
 	if err != nil {
 		logrus.WithError(err).Error("buffer read failed")
 		return
@@ -422,6 +493,8 @@ func flush(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, c
 	batchSize.Observe(float64(len(entries)))
 
 	if len(entries) == 0 {
+		totals.parseErrors += int(parseErrs)
+		totals.filtered += len(lines) - int(parseErrs)
 		logrus.Debug("all entries filtered, skipping save")
 		return
 	}
@@ -443,11 +516,16 @@ func flush(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, c
 		for _, line := range lines {
 			if writeErr := buf.Write(line); writeErr != nil {
 				logrus.WithError(writeErr).Warn("failed to re-buffer line after save failure")
+				totals.dropped++
 			}
 		}
 		bufferSize.Set(float64(buf.Len()))
 	} else {
 		saved := len(entries) - rejected
+		totals.saved += saved
+		totals.rejected += rejected
+		totals.parseErrors += int(parseErrs)
+		totals.filtered += len(lines) - int(parseErrs) - len(entries)
 		fields := logrus.Fields{"entries": saved}
 		if rejected > 0 {
 			fields["rejected"] = rejected
@@ -481,8 +559,14 @@ func updateCBState(cb *circuitbreaker.CircuitBreaker) {
 func runCheck(cfg *configParser.Config, parser *nginx.Parser, client *clickhouse.Client) {
 	allOK := true
 
-	// Config loaded
-	fmt.Println("✓ Config loaded")
+	if len(cfg.Problems) == 0 {
+		fmt.Println("✓ Config loaded")
+	} else {
+		for _, problem := range cfg.Problems {
+			fmt.Printf("✗ Config: %s\n", problem)
+		}
+		allOK = false
+	}
 
 	// Log format
 	if cfg.Nginx.LogFormatType == "json" {
@@ -519,6 +603,11 @@ func runCheck(cfg *configParser.Config, parser *nginx.Parser, client *clickhouse
 		allOK = false
 	} else {
 		fmt.Printf("✓ Log file: %s\n", cfg.Settings.LogPath)
+	}
+
+	if len(cfg.ClickHouse.Columns) == 0 {
+		fmt.Println("✗ Columns: clickhouse.columns is empty")
+		allOK = false
 	}
 
 	// ClickHouse checks

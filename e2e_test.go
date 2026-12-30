@@ -7,17 +7,21 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+
+	"github.com/mintance/nginx-clickhouse/buffer"
 )
 
 func envOrDefault(key, fallback string) string {
@@ -41,20 +45,40 @@ func testConnOpts(database string) *clickhouse.Options {
 	}
 }
 
-// buildBinary compiles the binary and returns its path.
-func buildBinary(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "nginx-clickhouse")
+// binDir holds the binary, which is built once for all tests.
+var binDir string
+
+func TestMain(m *testing.M) {
+	var err error
+	if binDir, err = os.MkdirTemp("", "nginx-clickhouse-e2e"); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	os.RemoveAll(binDir)
+	os.Exit(code)
+}
+
+var buildOnce = sync.OnceValues(func() (string, error) {
+	bin := filepath.Join(binDir, "nginx-clickhouse")
 	args := []string{"build", "-o", bin}
 	// With E2E_COVER_DIR set, the binary records which code each test ran.
-	if dir := os.Getenv("E2E_COVER_DIR"); dir != "" {
+	if os.Getenv("E2E_COVER_DIR") != "" {
 		args = append(args, "-cover", "-coverpkg=./...")
-		t.Setenv("GOCOVERDIR", dir)
 	}
 	cmd := exec.Command("go", append(args, ".")...)
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	return bin, cmd.Run()
+})
+
+// buildBinary compiles the binary on first use and returns its path.
+func buildBinary(t *testing.T) string {
+	t.Helper()
+	bin, err := buildOnce()
+	if err != nil {
 		t.Fatalf("build binary: %v", err)
+	}
+	if dir := os.Getenv("E2E_COVER_DIR"); dir != "" {
+		t.Setenv("GOCOVERDIR", dir)
 	}
 	return bin
 }
@@ -367,26 +391,233 @@ func TestIntegrationDiskBufferRecovery(t *testing.T) {
     type: disk
     disk_path: %s`, t.TempDir())
 
-	run := func(port, input string) {
-		t.Helper()
+	run := func(port, input string) error {
 		cmd := exec.Command(bin, "-stdin", "-config_path", writeTestConfigWith(t, "/dev/null", settings))
 		// The environment overrides the config file, and CI sets this variable.
 		cmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+port)
 		cmd.Stdin = strings.NewReader(input)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("run against port %s: %v", port, err)
-		}
+		return cmd.Run()
 	}
 
-	run("19999", testLogLines) // nothing listens here
+	// Nothing listens on this port. The second run finds the lines of the first
+	// one and must keep them too.
+	for _, input := range []string{testLogLines, ""} {
+		if err := run("19999", input); err == nil {
+			t.Error("exit status 0 although no line was saved")
+		}
+	}
 	if count := queryCount(t); count != 0 {
 		t.Fatalf("got %d rows while ClickHouse was unreachable, want 0", count)
 	}
-	run(chPort(), "")
+	if err := run(chPort(), ""); err != nil {
+		t.Errorf("run after recovery: %v", err)
+	}
 	if count := queryCount(t); count != 3 {
 		t.Errorf("got %d rows after recovery, want 3", count)
+	}
+
+	// Recovered lines must not hide that nothing in the new input was usable.
+	if err := run("19999", testLogLines); err == nil {
+		t.Error("exit status 0 although no line was saved")
+	}
+	if err := run(chPort(), "not a log line\n"); err == nil {
+		t.Error("exit status 0 although no line of the input was usable")
+	}
+	if count := queryCount(t); count != 6 {
+		t.Errorf("got %d rows after the second recovery, want 6", count)
+	}
+}
+
+// TestIntegrationOnceNextToService checks that an import works while the
+// service uses the metrics port, and that stored times don't depend on the time
+// zone the import runs in.
+func TestIntegrationOnceNextToService(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	logFile := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(logFile, []byte(testLogLines), 0644); err != nil {
+		t.Fatal(err)
+	}
+	service, err := net.Listen("tcp", ":2112")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	cmd := exec.Command(bin, "-once", "-config_path", writeTestConfig(t, logFile))
+	cmd.Env = append(os.Environ(), "TZ=Asia/Tokyo")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+
+	c, err := clickhouse.Open(testConnOpts("test_e2e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var rows uint64
+	var first uint32
+	if err := c.QueryRow(context.Background(), "SELECT count(), toUnixTimestamp(min(TimeLocal)) FROM access_log").Scan(&rows, &first); err != nil {
+		t.Fatal(err)
+	}
+	// 10/Oct/2000:13:55:36 -0700
+	if want := uint32(971211336); rows != 3 || first != want {
+		t.Errorf("got %d rows starting at %d, want 3 starting at %d", rows, first, want)
+	}
+}
+
+// TestIntegrationOnceInterrupted stops an import before the end of its input.
+// A named pipe that stays open keeps the import waiting for more lines.
+func TestIntegrationOnceInterrupted(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	pipe := filepath.Join(t.TempDir(), "access.log")
+	if err := syscall.Mkfifo(pipe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Opened for reading too, so that opening doesn't wait for the import.
+	w, err := os.OpenFile(pipe, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.WriteString(testLogLines); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bin, "-once", "-config_path", writeTestConfig(t, pipe))
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	waitForCount(t, 3)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("got %v, want exit status 1", err)
+	}
+}
+
+// TestIntegrationImportLosesLines covers imports that save some lines but can't
+// keep the others.
+func TestIntegrationImportLosesLines(t *testing.T) {
+	bin := buildBinary(t)
+	firstLine, _, _ := strings.Cut(testLogLines, "\n")
+	tests := []struct {
+		name, input, buffer, unsaved string
+	}{
+		// The limit has room for the first line only.
+		{"disk buffer full", testLogLines, "    max_disk_bytes: 150", `"unsaved":2`},
+		// Lines over 1 MB end the input.
+		{"line too long", firstLine + "\n" + strings.Repeat("x", 1<<20+1) + "\n" + testLogLines, "", `"unsaved":0`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupTestDB(t)
+			defer teardownTestDB(t)
+
+			settings := fmt.Sprintf("  buffer:\n    type: disk\n    disk_path: %s\n%s", t.TempDir(), tt.buffer)
+			cmd := exec.Command(bin, "-stdin", "-config_path", writeTestConfigWith(t, "/dev/null", settings))
+			cmd.Stdin = strings.NewReader(tt.input)
+			out, err := cmd.CombinedOutput()
+			if cmd.ProcessState.ExitCode() != 1 {
+				t.Errorf("got %v, want exit status 1", err)
+			}
+			for _, want := range []string{"import finished", `"saved":1`, tt.unsaved} {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("output does not contain %q:\n%s", want, out)
+				}
+			}
+			if count := queryCount(t); count != 1 {
+				t.Errorf("got %d rows, want 1", count)
+			}
+		})
+	}
+}
+
+// TestIntegrationImportRefused covers setups where an import would lose lines
+// or report rows that were never written.
+func TestIntegrationImportRefused(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	service, err := buffer.NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if err := service.Write("a line of the service"); err != nil {
+		t.Fatal(err)
+	}
+	shared := writeTestConfigWith(t, "/dev/null", "  buffer:\n    type: disk\n    disk_path: "+dir)
+	noColumns := writeTestConfig(t, "/dev/null")
+	replaceInFile(t, noColumns, "  columns:", "  colums:")
+
+	for _, tt := range []struct{ name, cfg, want string }{
+		{"disk buffer in use", shared, "another process is using this directory"},
+		{"no columns", noColumns, "clickhouse.columns is empty"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(bin, "-stdin", "-config_path", tt.cfg)
+			cmd.Stdin = strings.NewReader(testLogLines)
+			out, _ := cmd.CombinedOutput()
+			if cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(out), tt.want) {
+				t.Errorf("exit status %d, want 1 and %q in:\n%s", cmd.ProcessState.ExitCode(), tt.want, out)
+			}
+		})
+	}
+	if lines, err := service.ReadAll(); err != nil || len(lines) != 1 {
+		t.Errorf("service buffer has %d lines, err=%v, want 1", len(lines), err)
+	}
+}
+
+// TestIntegrationStdinStopped stops a busy stream. That is a normal end, so no
+// line that was read may be lost or reported as unsaved.
+func TestIntegrationStdinStopped(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	cmd := exec.Command(buildBinary(t), "-stdin", "-config_path", writeTestConfig(t, "/dev/null"))
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	go func() {
+		for {
+			if _, err := io.WriteString(stdin, testLogLines); err != nil {
+				return
+			}
+		}
+	}()
+	for deadline := time.Now().Add(20 * time.Second); queryCount(t) < 100; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("rows were not saved in time")
+		}
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("exit after SIGTERM: %v", err)
+	}
+	if !strings.Contains(out.String(), `"unsaved":0`) {
+		t.Error("the summary doesn't report 0 unsaved lines")
 	}
 }
 
@@ -462,6 +693,7 @@ func TestIntegrationCheckReportsProblems(t *testing.T) {
 	}{
 		{"unknown column", "RemoteAddr: remote_addr", "NoSuchColumn: remote_addr", []string{"NoSuchColumn", "Filters: 1 rules compiled"}},
 		{"unknown table", "table: access_log", "table: no_such_table", []string{`table "test_e2e.no_such_table" not found`}},
+		{"misspelled key", "max_buffer_size:", "max_bufer_size:", []string{"✗ Config:", "max_bufer_size"}},
 		{"missing log file", "log_path: /dev/null", "log_path: /nonexistent/access.log", []string{"✗ Log file: /nonexistent/access.log"}},
 	}
 	for _, tt := range tests {

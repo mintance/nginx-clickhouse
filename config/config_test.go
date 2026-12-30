@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v2"
@@ -89,6 +90,54 @@ nginx:
 	}
 	if cfg.Nginx.LogFormat != "$remote_addr - $remote_user" {
 		t.Errorf("expected LogFormat=$remote_addr - $remote_user, got %s", cfg.Nginx.LogFormat)
+	}
+}
+
+func TestReadReportsUnknownConfigKey(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(tmpFile, []byte("settings:\n  intervl: 5\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	configPath = tmpFile
+	cfg := Read()
+	if len(cfg.Problems) != 1 || !strings.Contains(cfg.Problems[0], "intervl") {
+		t.Fatalf("Problems = %v, want unknown intervl key", cfg.Problems)
+	}
+}
+
+func TestReadReportsRepeatedKey(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(tmpFile, []byte("clickhouse:\n  columns:\n    Status: status\n    Status: upstream_status\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	configPath = tmpFile
+	if cfg := Read(); len(cfg.Problems) != 1 || !strings.Contains(cfg.Problems[0], "Status") {
+		t.Errorf("Problems = %v, want the repeated Status key", cfg.Problems)
+	}
+}
+
+func TestReadAllowsMergeOverride(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "config.yml")
+	yml := `clickhouse:
+  columns:
+    <<: &base {Status: status, Request: request}
+    Status: upstream_status
+`
+	if err := os.WriteFile(tmpFile, []byte(yml), 0644); err != nil {
+		t.Fatal(err)
+	}
+	configPath = tmpFile
+	cfg := Read()
+	if len(cfg.Problems) != 0 || cfg.ClickHouse.Columns["Status"] != "upstream_status" || cfg.ClickHouse.Columns["Request"] != "request" {
+		t.Errorf("Problems = %v, Columns = %v", cfg.Problems, cfg.ClickHouse.Columns)
+	}
+}
+
+func TestConfigSampleHasNoProblems(t *testing.T) {
+	configPath = filepath.Join("..", "config-sample.yml")
+	cfg := Read()
+	if len(cfg.Problems) != 0 {
+		t.Errorf("sample config problems: %v", cfg.Problems)
 	}
 }
 

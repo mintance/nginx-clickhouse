@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"flag"
 	"os"
 	"strconv"
@@ -23,6 +24,9 @@ type Config struct {
 	Settings   SettingsConfig   `yaml:"settings"`
 	ClickHouse ClickHouseConfig `yaml:"clickhouse"`
 	Nginx      NginxConfig      `yaml:"nginx"`
+
+	// Problems lists unknown and repeated keys found in the YAML file.
+	Problems []string `yaml:"-"`
 }
 
 // RetryConfig holds retry behavior settings for ClickHouse writes.
@@ -127,6 +131,22 @@ func Read() *Config {
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		logrus.Fatal("config unmarshal error: ", err)
+	}
+
+	// Only warn about unknown and repeated keys: existing configs must keep
+	// working. The strict parser also calls a key repeated if it overrides a YAML
+	// merge, which is fine, so ignore those errors in files that use merges.
+	merges := strings.Contains(string(data), "<<:")
+	var strict Config
+	var typeErr *yaml.TypeError
+	if errors.As(yaml.UnmarshalStrict(data, &strict), &typeErr) {
+		for _, problem := range typeErr.Errors {
+			if merges && strings.Contains(problem, "already set in") {
+				continue
+			}
+			cfg.Problems = append(cfg.Problems, problem)
+			logrus.WithField("problem", problem).Warn("config key problem")
+		}
 	}
 
 	return &cfg

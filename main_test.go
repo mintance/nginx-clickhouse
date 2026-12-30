@@ -7,8 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/mintance/nginx-clickhouse/buffer"
 	configParser "github.com/mintance/nginx-clickhouse/config"
 	"github.com/mintance/nginx-clickhouse/filter"
 	"github.com/mintance/nginx-clickhouse/nginx"
@@ -113,6 +117,65 @@ func TestScanLinesNoTrailingNewline(t *testing.T) {
 	}
 	if got[1] != "line2" {
 		t.Errorf("expected last line 'line2', got %q", got[1])
+	}
+}
+
+func TestImportOK(t *testing.T) {
+	tests := []struct {
+		name     string
+		totals   lineTotals
+		buffered int
+		want     bool
+	}{
+		{"empty input", lineTotals{}, 0, true},
+		{"some rejected", lineTotals{saved: 2, rejected: 1}, 0, true},
+		{"some unparseable", lineTotals{saved: 2, parseErrors: 1}, 0, true},
+		{"all filtered", lineTotals{filtered: 3}, 0, true},
+		{"filtered and unparseable", lineTotals{filtered: 3, parseErrors: 1}, 0, true},
+		{"all rejected", lineTotals{rejected: 1}, 0, false},
+		{"all unparseable", lineTotals{parseErrors: 1}, 0, false},
+		{"lines left in the buffer", lineTotals{saved: 1}, 1, false},
+		{"lines dropped", lineTotals{saved: 1, dropped: 1}, 0, false},
+		{"input ended early", lineTotals{saved: 1, readErrors: 1}, 0, false},
+		{"only recovered lines saved", lineTotals{saved: 3, parseErrors: 1, recovered: 3}, 0, false},
+		{"recovered and own lines saved", lineTotals{saved: 4, parseErrors: 1, recovered: 3}, 0, true},
+		{"buffer unreadable", lineTotals{saved: 1, bufferFailed: true}, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.totals.importOK(tt.buffered); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// slowBuffer records whether two flushes ever drain it at the same time.
+type slowBuffer struct {
+	buffer.Buffer
+	active, overlaps atomic.Int32
+}
+
+func (b *slowBuffer) ReadAll() ([]string, error) {
+	if b.active.Add(1) > 1 {
+		b.overlaps.Add(1)
+	}
+	time.Sleep(20 * time.Millisecond)
+	b.active.Add(-1)
+	return nil, nil
+}
+
+// A flush at shutdown must wait for one that is already running, which holds
+// lines that are no longer in the buffer.
+func TestFlushRunsOneAtATime(t *testing.T) {
+	buf := &slowBuffer{}
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() { flush(buf, nil, nil, nil, nil) })
+	}
+	wg.Wait()
+	if n := buf.overlaps.Load(); n > 0 {
+		t.Errorf("%d flushes ran while another was running", n)
 	}
 }
 

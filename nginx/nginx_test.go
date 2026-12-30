@@ -2,6 +2,7 @@ package nginx
 
 import (
 	"testing"
+	"time"
 
 	"github.com/mintance/nginx-clickhouse/config"
 )
@@ -33,9 +34,35 @@ func TestNewParserInvalidLogType(t *testing.T) {
 
 func TestParseFieldTimeLocal(t *testing.T) {
 	result := ParseField("time_local", "04/Nov/2018:12:30:45 +0000")
-	expected := "2018-11-04 12:30:45"
-	if result != expected {
-		t.Errorf("expected %q, got %q", expected, result)
+	expected := time.Date(2018, time.November, 4, 12, 30, 45, 0, time.UTC)
+	got, ok := result.(time.Time)
+	if !ok || !got.Equal(expected) {
+		t.Errorf("expected %v, got %v", expected, result)
+	}
+}
+
+func TestConvertFieldTimeISO8601(t *testing.T) {
+	result, err := ConvertField("time_iso8601", "2018-11-04T12:30:45+02:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := result.(time.Time)
+	if want := time.Date(2018, time.November, 4, 10, 30, 45, 0, time.UTC); !ok || !got.Equal(want) {
+		t.Errorf("got %v, want %v", result, want)
+	}
+}
+
+func TestConvertFieldTimeLocalKeepsOffset(t *testing.T) {
+	result, err := ConvertField("time_local", "04/Nov/2018:12:30:45 +0200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := result.(time.Time)
+	if !ok {
+		t.Fatalf("got %T, want time.Time", result)
+	}
+	if got.Format(time.RFC3339) != "2018-11-04T12:30:45+02:00" || got.UTC().Format(time.RFC3339) != "2018-11-04T10:30:45Z" {
+		t.Errorf("got %s (%s UTC)", got.Format(time.RFC3339), got.UTC().Format(time.RFC3339))
 	}
 }
 
@@ -277,7 +304,7 @@ func TestParseJSONLineRejectsNonObjects(t *testing.T) {
 }
 
 func TestConvertFieldRejectsBadNumbers(t *testing.T) {
-	for _, f := range [][2]string{{"status", "abc"}, {"status", "200.5"}, {"request_time", "fast"}, {"time_local", "yesterday"}} {
+	for _, f := range [][2]string{{"status", "abc"}, {"status", "200.5"}, {"request_time", "fast"}, {"time_local", "yesterday"}, {"time_iso8601", "2026-11-03 10:00:00"}} {
 		if v, err := ConvertField(f[0], f[1]); err == nil {
 			t.Errorf("%s=%q: got %#v, want an error", f[0], f[1], v)
 		}
