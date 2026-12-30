@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/mintance/nginx-clickhouse/checkpoint"
 )
 
 func TestDiskBufferWriteRead(t *testing.T) {
@@ -19,48 +21,49 @@ func TestDiskBufferWriteRead(t *testing.T) {
 
 	want := []string{"line1", "line2", "line3", "line4", "line5"}
 	for _, line := range want {
-		if err := buf.Write(line); err != nil {
+		if err := buf.Write(line, checkpoint.Position{}); err != nil {
 			t.Fatalf("Write(%q): %v", line, err)
 		}
 	}
 
-	got, err := buf.ReadAll()
+	batch, err := buf.Take()
 	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
+		t.Fatalf("Take: %v", err)
 	}
-	if len(got) != len(want) {
-		t.Fatalf("ReadAll returned %d lines, want %d", len(got), len(want))
+	if batch == nil {
+		t.Fatal("Take = nil, want lines")
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("ReadAll()[%d] = %q, want %q", i, got[i], want[i])
-		}
+	if !slices.Equal(batch.Lines, want) {
+		t.Errorf("Take().Lines = %q, want %q", batch.Lines, want)
+	}
+	if err := buf.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
 	}
 
-	// Buffer should be empty after ReadAll.
+	// Buffer should be empty after Commit.
 	if buf.Len() != 0 {
-		t.Errorf("Len() after ReadAll = %d, want 0", buf.Len())
+		t.Errorf("Len() after Commit = %d, want 0", buf.Len())
 	}
-	got2, err := buf.ReadAll()
+	next, err := buf.Take()
 	if err != nil {
-		t.Fatalf("second ReadAll: %v", err)
+		t.Fatalf("second Take: %v", err)
 	}
-	if got2 != nil {
-		t.Errorf("second ReadAll = %v, want nil", got2)
+	if next != nil {
+		t.Errorf("second Take = %v, want nil", next)
 	}
 }
 
 func TestDiskBufferReplay(t *testing.T) {
 	dir := t.TempDir()
 
-	// Simulate first session: write lines and close without reading.
+	// Simulate first session: write lines and close without taking.
 	buf1, err := NewDiskBuffer(dir, 1<<20)
 	if err != nil {
 		t.Fatalf("NewDiskBuffer (session 1): %v", err)
 	}
 	want := []string{"alpha", "bravo", "charlie"}
 	for _, line := range want {
-		if err := buf1.Write(line); err != nil {
+		if err := buf1.Write(line, checkpoint.Position{}); err != nil {
 			t.Fatalf("Write(%q): %v", line, err)
 		}
 	}
@@ -73,44 +76,32 @@ func TestDiskBufferReplay(t *testing.T) {
 	}
 	defer buf2.Close()
 
-	got, err := buf2.Replay()
+	batch, err := buf2.Take()
 	if err != nil {
-		t.Fatalf("Replay: %v", err)
+		t.Fatalf("Take: %v", err)
 	}
-	if len(got) != len(want) {
-		t.Fatalf("Replay returned %d lines, want %d", len(got), len(want))
+	if batch == nil {
+		t.Fatal("Take = nil, want lines")
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("Replay()[%d] = %q, want %q", i, got[i], want[i])
-		}
+	if !slices.Equal(batch.Lines, want) {
+		t.Errorf("Take().Lines = %q, want %q", batch.Lines, want)
 	}
 }
 
 func TestDiskBufferRotation(t *testing.T) {
 	dir := t.TempDir()
 
-	// Use a small maxBytes but large enough to hold all data. The key is
-	// to trigger rotation by exceeding maxSegmentBytes per segment. We
-	// temporarily work around the 10 MB constant by writing many lines and
-	// checking that segment files are created. Instead, we directly test
-	// the segment creation logic by writing data that triggers rotation
-	// using a helper that overrides the segment size check.
-	//
-	// For a unit test we create a buffer with plenty of room and manually
-	// verify multiple segments get created by writing enough bytes.
-	// We'll write lines that are 1 MB each to force rotation.
+	// Write 1 MB lines until rotation at maxSegmentBytes creates a second
+	// segment.
 	buf, err := NewDiskBuffer(dir, 50*1024*1024) // 50 MB limit
 	if err != nil {
 		t.Fatalf("NewDiskBuffer: %v", err)
 	}
 	defer buf.Close()
 
-	// Each line is ~1 MB, so after ~10 lines we should have rotated at
-	// least once (maxSegmentBytes = 10 MB).
 	bigLine := strings.Repeat("x", 1024*1024) // 1 MB
 	for i := 0; i < 15; i++ {
-		if err := buf.Write(bigLine); err != nil {
+		if err := buf.Write(bigLine, checkpoint.Position{}); err != nil {
 			t.Fatalf("Write #%d: %v", i, err)
 		}
 	}
@@ -136,12 +127,12 @@ func TestDiskBufferEmpty(t *testing.T) {
 	}
 	defer buf.Close()
 
-	got, err := buf.ReadAll()
+	batch, err := buf.Take()
 	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
+		t.Fatalf("Take: %v", err)
 	}
-	if got != nil {
-		t.Errorf("ReadAll on empty buffer = %v, want nil", got)
+	if batch != nil {
+		t.Errorf("Take on empty buffer = %v, want nil", batch)
 	}
 }
 
@@ -156,7 +147,7 @@ func TestDiskBufferMaxBytes(t *testing.T) {
 
 	var gotFull bool
 	for i := 0; i < 200; i++ {
-		err := buf.Write("this is a moderately long line that eats space quickly")
+		err := buf.Write("this is a moderately long line that eats space quickly", checkpoint.Position{})
 		if errors.Is(err, ErrBufferFull) {
 			gotFull = true
 			break
@@ -184,6 +175,36 @@ func TestDiskBufferMaxBytes(t *testing.T) {
 	}
 }
 
+func TestDiskBufferMaxBytesFreedAfterCommit(t *testing.T) {
+	dir := t.TempDir()
+	const line = "line"
+	size := int64(len(line) + 1) // encoded without a position
+	buf, err := NewDiskBuffer(dir, size)
+	if err != nil {
+		t.Fatalf("NewDiskBuffer: %v", err)
+	}
+	defer buf.Close()
+
+	if err := buf.Write(line, checkpoint.Position{}); err != nil {
+		t.Fatalf("Write first line: %v", err)
+	}
+	if err := buf.Write(line, checkpoint.Position{}); !errors.Is(err, ErrBufferFull) {
+		t.Fatalf("Write second line = %v, want ErrBufferFull", err)
+	}
+	if _, err := buf.Take(); err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	if err := buf.Write(line, checkpoint.Position{}); !errors.Is(err, ErrBufferFull) {
+		t.Fatalf("Write while taken = %v, want ErrBufferFull", err)
+	}
+	if err := buf.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := buf.Write(line, checkpoint.Position{}); err != nil {
+		t.Fatalf("Write after Commit: %v", err)
+	}
+}
+
 func TestDiskBufferLongLine(t *testing.T) {
 	dir := t.TempDir()
 	buf, err := NewDiskBuffer(dir, 0)
@@ -192,7 +213,7 @@ func TestDiskBufferLongLine(t *testing.T) {
 	}
 	want := []string{strings.Repeat("x", 2<<20), "short"}
 	for _, line := range want {
-		if err := buf.Write(line); err != nil {
+		if err := buf.Write(line, checkpoint.Position{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,8 +227,12 @@ func TestDiskBufferLongLine(t *testing.T) {
 	if n := buf.Len(); n != 2 {
 		t.Errorf("Len() = %d after reopening, want 2", n)
 	}
-	if got, err := buf.ReadAll(); err != nil || !slices.Equal(got, want) {
-		t.Errorf("ReadAll: %d lines, err=%v, want the 2 lines written", len(got), err)
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take = %v, %v; want batch", batch, err)
+	}
+	if !slices.Equal(batch.Lines, want) {
+		t.Errorf("Take().Lines = %d lines with wrong content, want the 2 lines written", len(batch.Lines))
 	}
 }
 
@@ -226,4 +251,347 @@ func TestDiskBufferInUse(t *testing.T) {
 		t.Fatalf("after Close: %v", err)
 	}
 	second.Close()
+}
+
+func TestDiskBufferTakeRetry(t *testing.T) {
+	dir := t.TempDir()
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+
+	for _, line := range []string{"a", "b"} {
+		if err := buf.Write(line, checkpoint.Position{}); err != nil {
+			t.Fatalf("Write(%q): %v", line, err)
+		}
+	}
+	first, err := buf.Take()
+	if err != nil || first == nil {
+		t.Fatalf("first Take() = %v, %v; want batch", first, err)
+	}
+	if first.Retried {
+		t.Error("first Take().Retried = true, want false")
+	}
+	if err := buf.Write("c", checkpoint.Position{}); err != nil {
+		t.Fatalf("Write(c): %v", err)
+	}
+
+	second, err := buf.Take()
+	if err != nil || second == nil {
+		t.Fatalf("second Take() = %v, %v; want batch", second, err)
+	}
+	if !slices.Equal(second.Lines, []string{"a", "b"}) {
+		t.Errorf("second Take().Lines = %q, want [a b]", second.Lines)
+	}
+	if second.Token != first.Token {
+		t.Errorf("second Take().Token = %q, want %q", second.Token, first.Token)
+	}
+	if !second.Retried {
+		t.Error("second Take().Retried = false, want true")
+	}
+	if buf.Len() != 3 {
+		t.Errorf("Len() = %d, want 3", buf.Len())
+	}
+
+	if err := buf.Commit(); err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	if buf.Len() != 1 {
+		t.Errorf("Len() after Commit = %d, want 1", buf.Len())
+	}
+	next, err := buf.Take()
+	if err != nil || next == nil {
+		t.Fatalf("Take() after Commit = %v, %v; want batch", next, err)
+	}
+	if !slices.Equal(next.Lines, []string{"c"}) {
+		t.Errorf("Take() after Commit lines = %q, want [c]", next.Lines)
+	}
+	if next.Token == first.Token {
+		t.Error("Token after Commit equals the committed token, want a new one")
+	}
+	if next.Retried {
+		t.Error("Take() after Commit Retried = true, want false")
+	}
+}
+
+func TestDiskBufferBatchPosition(t *testing.T) {
+	dir := t.TempDir()
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+
+	p1 := checkpoint.Position{File: "log", Offset: 10}
+	p2 := checkpoint.Position{File: "log", Offset: 30}
+	writes := []struct {
+		line string
+		pos  checkpoint.Position
+	}{
+		{"a", p1},
+		{"b", checkpoint.Position{}},
+		{"c", p2},
+		{"d", checkpoint.Position{}},
+	}
+	for _, w := range writes {
+		if err := buf.Write(w.line, w.pos); err != nil {
+			t.Fatalf("Write(%q): %v", w.line, err)
+		}
+	}
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() = %v, %v; want batch", batch, err)
+	}
+	if batch.Position != p2 {
+		t.Errorf("Batch.Position = %+v, want %+v", batch.Position, p2)
+	}
+}
+
+func TestDiskBufferLastPosition(t *testing.T) {
+	dir := t.TempDir()
+	p1 := checkpoint.Position{File: "log", Offset: 10}
+	p2 := checkpoint.Position{File: "log", Offset: 20}
+
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Write("a", p1); err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Write("b", p2); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.LastPosition(); got != p2 {
+		t.Errorf("LastPosition() = %+v, want %+v", got, p2)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	buf, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.LastPosition(); got != p2 {
+		t.Errorf("LastPosition() after reopen = %+v, want %+v", got, p2)
+	}
+	if _, err := buf.Take(); err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	if err := buf.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	buf, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	if got := buf.LastPosition(); !got.IsZero() {
+		t.Errorf("LastPosition() when empty = %+v, want zero", got)
+	}
+}
+
+func TestDiskBufferTakeWithoutCommitSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	p := checkpoint.Position{File: "log", Offset: 42}
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"a", "b"} {
+		if err := buf.Write(line, p); err != nil {
+			t.Fatalf("Write(%q): %v", line, err)
+		}
+	}
+	if _, err := buf.Take(); err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	buf, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() after reopen = %v, %v; want batch", batch, err)
+	}
+	if !slices.Equal(batch.Lines, []string{"a", "b"}) {
+		t.Errorf("Take() after reopen lines = %q, want [a b]", batch.Lines)
+	}
+	if err := buf.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	buf, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	if buf.Len() != 0 {
+		t.Errorf("Len() after Commit and reopen = %d, want 0", buf.Len())
+	}
+	batch, err = buf.Take()
+	if err != nil {
+		t.Fatalf("Take() after Commit and reopen: %v", err)
+	}
+	if batch != nil {
+		t.Errorf("Take() after Commit and reopen = %v, want nil", batch)
+	}
+}
+
+func TestDiskBufferWriteAfterTakeSurvivesCommitAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	p := checkpoint.Position{File: "log", Offset: 7}
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Write("a", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buf.Take(); err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	if err := buf.Write("b", p); err != nil {
+		t.Fatalf("Write(b): %v", err)
+	}
+	if err := buf.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	buf, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() after reopen = %v, %v; want batch", batch, err)
+	}
+	if !slices.Equal(batch.Lines, []string{"b"}) {
+		t.Errorf("Take() after reopen lines = %q, want [b]", batch.Lines)
+	}
+	if batch.Position != p {
+		t.Errorf("Batch.Position = %+v, want %+v", batch.Position, p)
+	}
+	if batch.Retried {
+		t.Error("Retried = true, want false")
+	}
+}
+
+func TestDiskBufferCutOffPositionedLineDropped(t *testing.T) {
+	dir := t.TempDir()
+	p := checkpoint.Position{File: "log", Offset: 10}
+	data := encodeLine("kept", p) + positionMark + "log:20\tcut off"
+	if err := os.WriteFile(filepath.Join(dir, segmentName(0)), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() = %v, %v; want batch", batch, err)
+	}
+	if !slices.Equal(batch.Lines, []string{"kept"}) {
+		t.Errorf("Take().Lines = %q, want [kept]", batch.Lines)
+	}
+	if batch.Position != p {
+		t.Errorf("Batch.Position = %+v, want %+v", batch.Position, p)
+	}
+}
+
+func TestDiskBufferCutOffPlainLineKept(t *testing.T) {
+	dir := t.TempDir()
+	data := encodeLine("kept", checkpoint.Position{}) + "cut off"
+	if err := os.WriteFile(filepath.Join(dir, segmentName(0)), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() = %v, %v; want batch", batch, err)
+	}
+	if !slices.Equal(batch.Lines, []string{"kept", "cut off"}) {
+		t.Errorf("Take().Lines = %q, want [kept, cut off]", batch.Lines)
+	}
+}
+
+func TestDiskBufferPlainSegment(t *testing.T) {
+	dir := t.TempDir()
+	data := "old one\nold two\n"
+	if err := os.WriteFile(filepath.Join(dir, segmentName(0)), []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() = %v, %v; want batch", batch, err)
+	}
+	if !slices.Equal(batch.Lines, []string{"old one", "old two"}) {
+		t.Errorf("Take().Lines = %q, want [old one, old two]", batch.Lines)
+	}
+	if !batch.Position.IsZero() {
+		t.Errorf("Batch.Position = %+v, want zero", batch.Position)
+	}
+}
+
+func TestDiskBufferTabsAndColons(t *testing.T) {
+	dir := t.TempDir()
+	p := checkpoint.Position{File: "log-1", Offset: 123456789}
+	lines := []string{"GET /a\tb:c\tstatus:200", "plain:with\ttab"}
+	buf, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Write(lines[0], p); err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Write(lines[1], checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	buf, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Close()
+	batch, err := buf.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() after reopen = %v, %v; want batch", batch, err)
+	}
+	if !slices.Equal(batch.Lines, lines) {
+		t.Errorf("Take().Lines = %q, want %q", batch.Lines, lines)
+	}
+	if batch.Position != p {
+		t.Errorf("Batch.Position = %+v, want %+v", batch.Position, p)
+	}
 }

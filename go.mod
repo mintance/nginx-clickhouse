@@ -6,7 +6,6 @@ require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.53.0
 	github.com/expr-lang/expr v1.17.8
 	github.com/motiv8-team/go-ua-parser v0.6.1
-	github.com/papertrail/go-tail v0.0.0-20221103124010-5087eb6a0a07
 	github.com/prometheus/client_golang v1.25.0
 	github.com/satyrius/gonx v1.4.0
 	github.com/sirupsen/logrus v1.10.2
@@ -18,7 +17,6 @@ require (
 	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/go-faster/city v1.0.1 // indirect
 	github.com/go-faster/errors v0.8.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect

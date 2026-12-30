@@ -30,6 +30,8 @@ spec:
             - secretRef:
                 name: nginx-clickhouse-credentials
           env:
+            - name: CHECKPOINT_PATH
+              value: /var/lib/nginx-clickhouse/checkpoint.json
             - name: ENRICHMENT_HOSTNAME
               valueFrom:
                 fieldRef:
@@ -53,9 +55,11 @@ spec:
             - name: config
               mountPath: /etc/nginx-clickhouse
               readOnly: true
+            - name: checkpoint
+              mountPath: /var/lib/nginx-clickhouse
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 2112
             initialDelaySeconds: 10
             periodSeconds: 30
@@ -81,6 +85,10 @@ spec:
         - name: config
           configMap:
             name: nginx-clickhouse
+        - name: checkpoint
+          hostPath:
+            path: /var/lib/nginx-clickhouse
+            type: DirectoryOrCreate
 
       # nodeSelector:
       #   kubernetes.io/os: linux

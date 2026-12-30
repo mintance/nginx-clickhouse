@@ -14,7 +14,7 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 ## Rules
 
 - `-parse` and `-check` never write data, so run them freely. `-once`, `-stdin` and running without a mode **do write**. Get the user's approval before you run those, create or alter a table, or restart the service. Say which host, database and table it affects.
-- Never import the same lines twice. There is no deduplication.
+- Delivery is at-least-once. There is no client-side deduplication: avoid importing the same lines twice. Retries of one batch carry an `insert_deduplication_token`, which ClickHouse uses only if the table has a deduplication window (ReplicatedMergeTree by default; plain MergeTree needs `non_replicated_deduplication_window = 100`). The token does not survive a restart.
 - Don't print passwords from the config or environment.
 - Test every config change on real lines, and fix the config until this exits with 0:
 
@@ -26,7 +26,7 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 
 **Config**
 - Misspelled or wrongly indented keys are ignored. The tool logs a warning for each, and `-check` fails. Before v1.0.23 there was no warning.
-- Environment variables override the file: `CLICKHOUSE_*`, `LOG_PATH`, `NGINX_LOG_*`, `FILTER_RULES`.
+- Environment variables override the file: `CLICKHOUSE_*`, `LOG_PATH`, `CHECKPOINT_PATH`, `NGINX_LOG_*`, `FILTER_RULES`.
 - `clickhouse.port` is the native port (9000, or 9440 with TLS), not HTTP 8123.
 - `nginx.log_format` must match the format that the site's `access_log` uses, character for character.
 - In text formats, put `$upstream_*` variables in quotes, in NGINX too: `"$upstream_response_time"`. They can hold several values, such as `0.900, 0.400`. Without quotes only the first is read, and no error is shown.
@@ -45,7 +45,8 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 - After a failed import, don't just run it again: if `saved` isn't 0, those rows are added twice. With a disk buffer, the next run saves the unsaved lines.
 - A disk buffer directory belongs to one process. To import while the service runs, set `BUFFER_TYPE=memory` or another `BUFFER_DISK_PATH`.
 - Before v1.0.23 the exit code was always 0, there was no summary, and an import stopped with `metrics server failed` if the service ran on the same host.
-- The service reads the file from the start each time it starts, which duplicates rows. `settings.seek_from_end: true` avoids that, but skips lines written while it was down.
+- In tail mode the read position is saved after each batch (`settings.checkpoint_path`; with a disk buffer it defaults to `<disk_path>/checkpoint.json`) and a restart continues there. Without a checkpoint (memory buffer and no `checkpoint_path`), a restart reads the file from the start, which duplicates rows; `seek_from_end: true` avoids that but skips lines written while it was down. `seek_from_end` only matters when there is no saved position. `-once` and `-stdin` don't use the checkpoint. Before v1.0.24 there was no checkpoint.
+- After rotation while the service was down, it finds the old file next to the log by content (e.g. `access.log.1`) and finishes it before the current file. Compressed files are not searched (use logrotate `delaycompress`), and if the log rotated more than once while down, the files in between are skipped; import them with `-once`.
 
 ## Rows are missing
 

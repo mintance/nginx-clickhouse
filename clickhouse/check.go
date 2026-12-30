@@ -22,7 +22,7 @@ func (c *Client) Check() []CheckResult {
 
 	// 1. Test connection
 	c.mu.Lock()
-	err := c.connect()
+	err := c.connect(context.Background())
 	c.mu.Unlock()
 
 	if err != nil {

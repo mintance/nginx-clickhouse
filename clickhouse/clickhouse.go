@@ -114,10 +114,19 @@ func NewClient(cfg *config.Config) *Client {
 	return &Client{cfg: cfg}
 }
 
-// Save batch-inserts valid parsed log entries into ClickHouse. Rows that fail
-// type conversion or validation are skipped and counted as rejected. Transient
-// insert failures are retried using the retry configuration in cfg.
+// Save is SaveBatch without a deduplication token.
 func (c *Client) Save(entries []nginx.LogEntry) (rejected int, err error) {
+	return c.SaveBatch(entries, "")
+}
+
+// SaveBatch batch-inserts valid parsed log entries into ClickHouse. Rows that
+// fail type conversion or validation are skipped and counted as rejected.
+// Transient insert failures are retried using the retry configuration in cfg.
+//
+// A failed insert may have been stored if only the reply was lost. If token is
+// set, tables with a deduplication window ignore a repeated insert with the same
+// token.
+func (c *Client) SaveBatch(entries []nginx.LogEntry, token string) (rejected int, err error) {
 	if len(entries) == 0 || len(c.cfg.ClickHouse.Columns) == 0 {
 		return 0, nil
 	}
@@ -139,7 +148,7 @@ func (c *Client) Save(entries []nginx.LogEntry) (rejected int, err error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 
-		if err := c.connect(); err != nil {
+		if err := c.connect(context.Background()); err != nil {
 			c.resetConn()
 			return err
 		}
@@ -153,17 +162,23 @@ func (c *Client) Save(entries []nginx.LogEntry) (rejected int, err error) {
 		}
 		query := fmt.Sprintf("INSERT INTO %s (%s)", table, strings.Join(quoted, ", "))
 
-		ctx := context.Background()
+		// Since ClickHouse 26.2, async inserts are on by default, so turn them off
+		// explicitly.
+		settings := clickhouse.Settings{"async_insert": 0}
 		if c.cfg.ClickHouse.UseServerSideBatching {
 			// Enable ClickHouse async inserts with wait=true so the server
 			// confirms the data has been flushed to disk before returning,
 			// preserving at-least-once delivery guarantees.
-			ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+			settings = clickhouse.Settings{
 				"async_insert":                 1,
 				"wait_for_async_insert":        1,
 				"async_insert_busy_timeout_ms": 200,
-			}))
+			}
 		}
+		if token != "" {
+			settings["insert_deduplication_token"] = token
+		}
+		ctx := clickhouse.Context(context.Background(), clickhouse.WithSettings(settings))
 
 		batch, err := c.conn.PrepareBatch(ctx, query)
 		if err != nil {
@@ -220,16 +235,21 @@ func (c *Client) Save(entries []nginx.LogEntry) (rejected int, err error) {
 	return rejected, err
 }
 
-// Healthy reports whether the client can reach ClickHouse. It returns false
-// if no connection has been established or if a ping fails.
+// healthTimeout limits how long Healthy waits for ClickHouse.
+const healthTimeout = 5 * time.Second
+
+// Healthy reports whether the client can reach ClickHouse. It connects if there
+// is no connection yet, for example because nothing was logged so far.
 func (c *Client) Healthy() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
+	defer cancel()
 	if c.conn == nil {
-		return false
+		return c.connect(ctx) == nil
 	}
-	return c.conn.Ping(context.Background()) == nil
+	return c.conn.Ping(ctx) == nil
 }
 
 // Close closes the underlying ClickHouse connection if one is open.
@@ -247,7 +267,7 @@ func (c *Client) Close() error {
 
 // connect opens a new ClickHouse connection if one does not already exist.
 // The caller must hold c.mu.
-func (c *Client) connect() error {
+func (c *Client) connect(ctx context.Context) error {
 	if c.conn != nil {
 		return nil
 	}
@@ -296,7 +316,8 @@ func (c *Client) connect() error {
 		return fmt.Errorf("open connection: %w", err)
 	}
 
-	if err := conn.Ping(context.Background()); err != nil {
+	if err := conn.Ping(ctx); err != nil {
+		_ = conn.Close()
 		return fmt.Errorf("ping: %w", err)
 	}
 

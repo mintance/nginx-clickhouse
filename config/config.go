@@ -41,6 +41,7 @@ type SettingsConfig struct {
 	Interval       int                  `yaml:"interval"`
 	LogPath        string               `yaml:"log_path"`
 	SeekFromEnd    bool                 `yaml:"seek_from_end"`
+	CheckpointPath string               `yaml:"checkpoint_path"` // file that stores the read position; defaults to disk_path/checkpoint.json with a disk buffer
 	MaxBufferSize  int                  `yaml:"max_buffer_size"`
 	Retry          RetryConfig          `yaml:"retry"`
 	Buffer         BufferConfig         `yaml:"buffer"`
@@ -158,6 +159,10 @@ func Read() *Config {
 func (c *Config) SetEnvVariables() {
 	if v := os.Getenv("LOG_PATH"); v != "" {
 		c.Settings.LogPath = v
+	}
+
+	if v := os.Getenv("CHECKPOINT_PATH"); v != "" {
+		c.Settings.CheckpointPath = v
 	}
 
 	if v := os.Getenv("FLUSH_INTERVAL"); v != "" {

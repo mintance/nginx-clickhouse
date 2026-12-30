@@ -1,0 +1,99 @@
+// Package checkpoint stores how far a log file has been read, so that a restart
+// continues there instead of reading the file again.
+package checkpoint
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// Position is a place in a log file: the end of a line. The zero value means
+// that the position is unknown, as for lines read from stdin.
+type Position struct {
+	// File identifies the log file by its content, so it stays the same when the
+	// file is renamed or copied by log rotation. It has no spaces.
+	File string `json:"file"`
+	// Offset is the number of bytes up to and including the line.
+	Offset int64 `json:"offset"`
+}
+
+// IsZero reports whether the position is unknown.
+func (p Position) IsZero() bool { return p == Position{} }
+
+// Store keeps the position of one log file in a small JSON file.
+type Store struct {
+	path    string
+	logPath string
+}
+
+type state struct {
+	LogPath string `json:"log_path"`
+	Position
+}
+
+// NewStore returns a Store that writes to path. It creates the directory and
+// checks that it is writable, so that a wrong path is found at startup.
+func NewStore(path, logPath string) (*Store, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("creating checkpoint directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".checkpoint-*")
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint directory is not writable: %w", err)
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return &Store{path: path, logPath: logPath}, nil
+}
+
+// Load returns the saved position. It is zero if nothing was saved yet, or if
+// the checkpoint belongs to another log path.
+func (s *Store) Load() (Position, error) {
+	data, err := os.ReadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Position{}, nil
+	}
+	if err != nil {
+		return Position{}, fmt.Errorf("reading checkpoint: %w", err)
+	}
+	var st state
+	if err := json.Unmarshal(data, &st); err != nil {
+		return Position{}, fmt.Errorf("parsing checkpoint %s: %w", s.path, err)
+	}
+	if st.LogPath != s.logPath {
+		return Position{}, nil
+	}
+	return st.Position, nil
+}
+
+// Save replaces the saved position. A crash leaves either the old or the new
+// one, never a partial file.
+func (s *Store) Save(p Position) error {
+	data, err := json.Marshal(state{LogPath: s.logPath, Position: p})
+	if err != nil {
+		return fmt.Errorf("encoding checkpoint: %w", err)
+	}
+	f, err := os.CreateTemp(filepath.Dir(s.path), ".checkpoint-*")
+	if err != nil {
+		return fmt.Errorf("creating checkpoint: %w", err)
+	}
+	defer os.Remove(f.Name()) // fails after the rename, which is fine
+	_, err = f.Write(append(data, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), s.path)
+	}
+	if err != nil {
+		return fmt.Errorf("writing checkpoint: %w", err)
+	}
+	return nil
+}

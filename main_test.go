@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,9 +14,11 @@ import (
 	"time"
 
 	"github.com/mintance/nginx-clickhouse/buffer"
+	"github.com/mintance/nginx-clickhouse/checkpoint"
 	configParser "github.com/mintance/nginx-clickhouse/config"
 	"github.com/mintance/nginx-clickhouse/filter"
 	"github.com/mintance/nginx-clickhouse/nginx"
+	"github.com/mintance/nginx-clickhouse/tail"
 )
 
 func TestScanLinesFromReader(t *testing.T) {
@@ -156,7 +159,9 @@ type slowBuffer struct {
 	active, overlaps atomic.Int32
 }
 
-func (b *slowBuffer) ReadAll() ([]string, error) {
+func (b *slowBuffer) Len() int { return 0 }
+
+func (b *slowBuffer) Take() (*buffer.Batch, error) {
 	if b.active.Add(1) > 1 {
 		b.overlaps.Add(1)
 	}
@@ -166,7 +171,7 @@ func (b *slowBuffer) ReadAll() ([]string, error) {
 }
 
 // A flush at shutdown must wait for one that is already running, which holds
-// lines that are no longer in the buffer.
+// lines that it has not saved yet.
 func TestFlushRunsOneAtATime(t *testing.T) {
 	buf := &slowBuffer{}
 	var wg sync.WaitGroup
@@ -176,6 +181,45 @@ func TestFlushRunsOneAtATime(t *testing.T) {
 	wg.Wait()
 	if n := buf.overlaps.Load(); n > 0 {
 		t.Errorf("%d flushes ran while another was running", n)
+	}
+}
+
+// When the buffer is full, reading must pause and not lose the line.
+func TestWaitWrite(t *testing.T) {
+	buf := buffer.NewMemoryBuffer(1)
+	line := tail.Line{Text: "b", Position: checkpoint.Position{File: "f", Offset: 4}}
+	if err := buf.Write("a", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	done := make(chan error)
+	go func() { done <- waitWrite(buf, line, buffer.ErrBufferFull, stop) }()
+	select {
+	case err := <-done:
+		t.Fatalf("did not wait for room: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	if _, err := buf.Take(); err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if batch, _ := buf.Take(); batch == nil || batch.Lines[0] != "b" || batch.Position != line.Position {
+		t.Errorf("got %+v, want line b", batch)
+	}
+
+	close(stop)
+	if err := waitWrite(buf, line, buffer.ErrBufferFull, stop); !errors.Is(err, errStopped) {
+		t.Errorf("got %v, want errStopped", err)
+	}
+	// A line that can never fit must not block reading.
+	if err := waitWrite(buffer.NewMemoryBuffer(0), line, buffer.ErrBufferFull, nil); !errors.Is(err, buffer.ErrBufferFull) {
+		t.Errorf("got %v, want ErrBufferFull", err)
 	}
 }
 
