@@ -268,6 +268,38 @@ func TestCheckpointBuffer(t *testing.T) {
 	}
 }
 
+// The lines are saved, so they must leave the buffer even if the position can't
+// be stored.
+func TestCheckpointBufferSaveFails(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "a.log")
+	if err := os.WriteFile(logFile, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lines, _, err := tail.Start(ctx, tail.Config{Path: logFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := <-lines
+	path := filepath.Join(dir, "state", "checkpoint.json")
+	store, err := checkpoint.NewStore(path, logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o755); err != nil { // can't be replaced by a file
+		t.Fatal(err)
+	}
+	buf := checkpointBuffer{Buffer: buffer.NewMemoryBuffer(1), store: store, logPath: logFile}
+	if err := buf.Write(line.Text, line.Position); err != nil {
+		t.Fatal(err)
+	}
+	if err := buf.Commit(); err != nil || buf.Len() != 0 {
+		t.Errorf("Commit() = %v, Len() = %d, want no error and an empty buffer", err, buf.Len())
+	}
+}
+
 func resetFlushState(t *testing.T) {
 	t.Helper()
 	prepared = preparedBatch{}
@@ -350,7 +382,7 @@ func TestOpenCheckpointDefaultsForDiskBuffer(t *testing.T) {
 	cfg.Settings.Buffer.Type = "disk"
 	cfg.Settings.Buffer.DiskPath = diskPath
 	cfg.Settings.LogPath = filepath.Join(diskPath, "access.log")
-	store, pos := openCheckpoint(cfg)
+	store, pos := openCheckpoint(cfg, cfg.Settings.LogPath)
 	if store == nil || !pos.IsZero() {
 		t.Fatalf("openCheckpoint() = (%v, %+v), want store and zero position", store, pos)
 	}
@@ -362,7 +394,7 @@ func TestOpenCheckpointDefaultsForDiskBuffer(t *testing.T) {
 		t.Fatalf("default checkpoint missing: %v", err)
 	}
 	cfg.Settings.Buffer.Type = "memory"
-	if store, pos := openCheckpoint(cfg); store != nil || !pos.IsZero() {
+	if store, pos := openCheckpoint(cfg, cfg.Settings.LogPath); store != nil || !pos.IsZero() {
 		t.Fatalf("memory openCheckpoint() = (%v, %+v), want nil and zero", store, pos)
 	}
 }

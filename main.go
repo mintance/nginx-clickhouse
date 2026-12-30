@@ -243,15 +243,22 @@ func main() {
 	// it saves lines that the service left in the buffer, it must also move the
 	// position of the service.
 	tailMode := !onceMode && !stdinMode
-	if !tail.Owns(cfg.Settings.LogPath, buffered) {
+	logPath := cfg.Settings.LogPath
+	if !tailMode && !buffered.IsZero() {
+		// Here log_path can be the file to import instead of the service's log.
+		if p := checkpoint.LogPath(checkpointPath(cfg)); p != "" {
+			logPath = p
+		}
+	}
+	if !tail.Owns(logPath, buffered) {
 		buffered = checkpoint.Position{} // log_path has changed
 	}
 	var store *checkpoint.Store
 	var resume checkpoint.Position
 	if tailMode || !buffered.IsZero() {
-		store, resume = openCheckpoint(cfg)
+		store, resume = openCheckpoint(cfg, logPath)
 		if store != nil {
-			buf = checkpointBuffer{Buffer: buf, store: store, logPath: cfg.Settings.LogPath}
+			buf = checkpointBuffer{Buffer: buf, store: store, logPath: logPath}
 		}
 		// The buffer can also have old lines, if it was not used for some time.
 		if !buffered.IsZero() && (resume.IsZero() || buffered.Seq > resume.Seq) {
@@ -465,13 +472,19 @@ func (b checkpointBuffer) Commit() error {
 	return b.Buffer.Commit()
 }
 
-// openCheckpoint returns the store for the read position and the position saved
-// by the previous run. The store is nil if no path is configured.
-func openCheckpoint(cfg *configParser.Config) (*checkpoint.Store, checkpoint.Position) {
-	path := cfg.Settings.CheckpointPath
-	if path == "" && cfg.Settings.Buffer.Type == "disk" {
-		path = filepath.Join(cfg.Settings.Buffer.DiskPath, "checkpoint.json")
+// checkpointPath returns the file for the read position, or "" if there is none.
+func checkpointPath(cfg *configParser.Config) string {
+	if cfg.Settings.CheckpointPath == "" && cfg.Settings.Buffer.Type == "disk" {
+		return filepath.Join(cfg.Settings.Buffer.DiskPath, "checkpoint.json")
 	}
+	return cfg.Settings.CheckpointPath
+}
+
+// openCheckpoint returns the store for the read position in the log at logPath
+// and the position saved by the previous run. The store is nil if no path is
+// configured.
+func openCheckpoint(cfg *configParser.Config, logPath string) (*checkpoint.Store, checkpoint.Position) {
+	path := checkpointPath(cfg)
 	if path == "" {
 		if cfg.Settings.SeekFromEnd {
 			logrus.Warn("checkpoint_path is not set: lines logged while this service is down will be skipped")
@@ -480,7 +493,7 @@ func openCheckpoint(cfg *configParser.Config) (*checkpoint.Store, checkpoint.Pos
 		}
 		return nil, checkpoint.Position{}
 	}
-	store, err := checkpoint.NewStore(path, cfg.Settings.LogPath)
+	store, err := checkpoint.NewStore(path, logPath)
 	if err != nil {
 		logrus.WithError(err).Fatal("can't use checkpoint_path")
 	}

@@ -60,6 +60,20 @@ func NewStore(path, logPath string) (*Store, error) {
 	return &Store{path: path, logPath: logPath}, nil
 }
 
+// LogPath returns the path of the log that the checkpoint at path belongs to, or
+// "" if there is no valid checkpoint.
+func LogPath(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var st state
+	if json.Unmarshal(data, &st) != nil {
+		return ""
+	}
+	return st.LogPath
+}
+
 // Load returns the saved position. It is zero if nothing was saved yet, or if
 // the checkpoint belongs to another log path.
 func (s *Store) Load() (Position, error) {
@@ -99,6 +113,11 @@ func (s *Store) Save(p Position) error {
 	}
 	defer os.Remove(f.Name()) // fails after the rename, which is fine
 	_, err = f.Write(append(data, '\n'))
+	if err == nil {
+		// An import can run as another user than the service, which must still
+		// be able to read the file.
+		err = f.Chmod(0o644)
+	}
 	if err == nil {
 		err = f.Sync()
 	}

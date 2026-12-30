@@ -471,8 +471,11 @@ func siblings(path string) []os.DirEntry {
 
 // findRotated returns the file next to path that pos belongs to, or nil if there
 // is none, for example because it was compressed. The content decides, so any
-// name that starts like the log will do.
+// name that starts like the log will do. Of several copies, the longest one has
+// all lines.
 func findRotated(path string, pos checkpoint.Position) *os.File {
+	var found *os.File
+	var size int64
 	for _, e := range siblings(path) {
 		name := filepath.Join(filepath.Dir(path), e.Name())
 		f, err := os.Open(name)
@@ -480,15 +483,19 @@ func findRotated(path string, pos checkpoint.Position) *os.File {
 			continue // other logs may not be readable
 		}
 		same, err := matches(f, path, pos)
-		if same {
-			return f
-		}
-		f.Close()
 		if err != nil {
 			logrus.WithError(err).WithField("path", name).Warn("can't tell whether this file has unread lines")
 		}
+		if same {
+			if info, err := f.Stat(); err == nil && (found == nil || info.Size() > size) {
+				found, f, size = f, found, info.Size()
+			}
+		}
+		if f != nil {
+			f.Close()
+		}
 	}
-	return nil
+	return found
 }
 
 var (

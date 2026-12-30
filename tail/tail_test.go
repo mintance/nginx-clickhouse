@@ -541,6 +541,8 @@ func TestUnreadableRotationIsSkipped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "access.log")
 	writeFile(t, path, "a\n")
 	pos := expect(t, start(t, Config{Path: path}), "a")
+	appendFile(t, path, "unread\n")
+	setAge(t, path, -time.Second) // file times are coarse
 	rename(t, path, path+".1")
 	if err := os.Chmod(path+".1", 0); err != nil {
 		t.Fatal(err)
@@ -548,4 +550,46 @@ func TestUnreadableRotationIsSkipped(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(path+".1", 0o644) })
 	writeFile(t, path, "current\n")
 	expect(t, start(t, Config{Path: path, Resume: pos}), "current")
+}
+
+// A crash of NGINX can leave a last line without a line break in the old file.
+func TestLastLineOfRotatedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "a\ncut off")
+	lines := start(t, Config{Path: path})
+	expect(t, lines, "a")
+	expectNone(t, lines) // could still be completed
+	rename(t, path, path+".1")
+	writeFile(t, path, "b\n")
+	expect(t, lines, "cut off", "b")
+}
+
+func TestRunRetriesAfterErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "a\n")
+	tail := manualTailer(t, path)
+	stepLines(t, tail, "a")
+	rename(t, path, path+".moved")
+	tail.broken = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tail.run(ctx)
+	expectNone(t, tail.lines)
+	appendFile(t, path+".moved", "b\n")
+	rename(t, path+".moved", path)
+	expect(t, tail.lines, "b")
+}
+
+// A copy made by hand can lack the lines logged after it was made.
+func TestResumeWithPartialCopy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	writeFile(t, path, "a\n")
+	pos := expect(t, start(t, Config{Path: path}), "a")
+	writeFile(t, filepath.Join(dir, "access-backup.log"), "a\nb\n")
+	writeFile(t, path+".1", "a\nb\nc\n")
+	writeFile(t, path+".old", "a\n")
+	writeFile(t, path, "d\n")
+	expect(t, start(t, Config{Path: path, Resume: pos}), "b", "c", "d")
 }

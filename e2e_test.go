@@ -522,10 +522,40 @@ func TestIntegrationRestart(t *testing.T) {
 	}
 }
 
+// TestIntegrationStopWhilePaused checks that lines are not lost if the service
+// stops while its buffer is full and ClickHouse is down.
+func TestIntegrationStopWhilePaused(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	logFile := filepath.Join(t.TempDir(), "access.log")
+	appendLines(t, logFile, linesOfMinute(1)+linesOfMinute(2))
+	cfgPath := writeTestConfigWith(t, logFile, "  checkpoint_path: "+filepath.Join(t.TempDir(), "checkpoint.json")+
+		"\n  retry:\n    max_retries: 1")
+	replaceInFile(t, cfgPath, "max_buffer_size: 100", "max_buffer_size: 2")
+
+	cmd := startService(t, cfgPath, "19999")
+	time.Sleep(1500 * time.Millisecond)
+	stopService(t, cmd, syscall.SIGTERM)
+
+	cmd = startService(t, cfgPath, chPort())
+	waitForCount(t, 6)
+	stopService(t, cmd, syscall.SIGTERM)
+	if count := queryCount(t); count != 6 {
+		t.Errorf("got %d rows, want 6", count)
+	}
+}
+
 // TestIntegrationImportFromServiceBuffer checks that an import that saves the
 // lines a service left in its buffer also moves the position of the service, and
 // that the start position with seek_from_end survives a restart before any save.
 func TestIntegrationImportFromServiceBuffer(t *testing.T) {
+	for _, mode := range []string{"-stdin", "-once"} {
+		t.Run(mode, func(t *testing.T) { testImportFromServiceBuffer(t, mode) })
+	}
+}
+
+func testImportFromServiceBuffer(t *testing.T, mode string) {
 	setupTestDB(t)
 	defer teardownTestDB(t)
 
@@ -546,7 +576,7 @@ func TestIntegrationImportFromServiceBuffer(t *testing.T) {
 
 	other := filepath.Join(dir, "other")
 	appendLines(t, other, linesOfMinute(3))
-	importCmd := exec.Command(buildBinary(t), "-stdin", "-config_path", cfgPath)
+	importCmd := exec.Command(buildBinary(t), mode, "-config_path", cfgPath)
 	input, err := os.Open(other)
 	if err != nil {
 		t.Fatal(err)
@@ -554,6 +584,9 @@ func TestIntegrationImportFromServiceBuffer(t *testing.T) {
 	defer input.Close()
 	importCmd.Stdin = input
 	importCmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+chPort())
+	if mode == "-once" { // imports a file other than the service's log
+		importCmd.Env = append(importCmd.Env, "LOG_PATH="+other)
+	}
 	if out, err := importCmd.CombinedOutput(); err != nil {
 		t.Fatalf("import: %v\n%s", err, out)
 	}

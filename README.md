@@ -420,7 +420,7 @@ Only one process can use a buffer directory at a time; a second one stops with a
 
 ### Read Position (Checkpoint)
 
-In tail mode, nginx-clickhouse can save the read position in a JSON file (`settings.checkpoint_path` or `CHECKPOINT_PATH`). The position is saved after each batch is done. A restart continues there.
+In tail mode, nginx-clickhouse can save the read position in a JSON file (`settings.checkpoint_path` or `CHECKPOINT_PATH`). The position is saved after each batch is done. A restart continues there. If the position can't be saved, for example because the disk is full, an error is logged and logs are still sent, but a restart would then store the lines since the last saved position again.
 
 With `buffer.type: disk`, the default is `<disk_path>/checkpoint.json`. With a memory buffer, it is off unless `checkpoint_path` is set, and a warning is logged. Without a checkpoint, a restart re-reads the log file from the start (duplicates), or with `seek_from_end` skips lines logged while the service was down.
 

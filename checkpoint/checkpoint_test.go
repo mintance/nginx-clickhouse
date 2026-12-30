@@ -126,6 +126,38 @@ func TestNewStoreDirectoryIsFile(t *testing.T) {
 	}
 }
 
+func TestStoreErrors(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to read-only directories")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "checkpoint.json")
+	store, err := NewStore(path, "a.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(); err == nil {
+		t.Error("Load() of a directory succeeded")
+	}
+	if err := store.Save(Position{File: "f", Offset: 1}); err == nil {
+		t.Error("Save() over a directory succeeded")
+	}
+
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	if err := store.Save(Position{File: "f", Offset: 1}); err == nil {
+		t.Error("Save() in a read-only directory succeeded")
+	}
+	if _, err := NewStore(path, "a.log"); err == nil {
+		t.Error("NewStore() in a read-only directory succeeded")
+	}
+}
+
 func TestStoreSaveLeavesNoTempFiles(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "checkpoint.json")
@@ -195,5 +227,36 @@ func TestStoreSaveIgnoresLowerSeqAndRoundTripsPosition(t *testing.T) {
 	got, err = restarted.Load()
 	if err != nil || got != equal {
 		t.Fatalf("lower Seq replaced loaded checkpoint: %+v, %v", got, err)
+	}
+}
+
+// An import that runs as root must not lock the service out.
+func TestStoreFileIsReadableByOthers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint.json")
+	store, err := NewStore(path, "a.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := LogPath(path); got != "" {
+		t.Errorf("LogPath() without a file = %q, want none", got)
+	}
+	if err := store.Save(Position{File: "f", Offset: 1}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Errorf("mode = %v, want 0644", info.Mode().Perm())
+	}
+	if got := LogPath(path); got != "a.log" {
+		t.Errorf("LogPath() = %q, want a.log", got)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := LogPath(path); got != "" {
+		t.Errorf("LogPath() of an invalid file = %q, want none", got)
 	}
 }
