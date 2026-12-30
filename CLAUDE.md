@@ -89,11 +89,11 @@ CI will reject PRs that fail any of these checks.
 ## Testing
 
 ```bash
-go test ./... -v -race              # 147 unit tests across 8 packages
+go test ./... -v -race              # 148 unit tests across 8 packages
 go test ./clickhouse/ -v -tags integration  # Integration tests (requires ClickHouse)
 ```
 
-Packages with tests: main (11 unit + 14 e2e), retry (7), buffer (12), circuitbreaker (5), clickhouse (26 unit + 16 integration), config (34), filter (26), nginx (26).
+Packages with tests: main (11 unit + 14 e2e), retry (7), buffer (12), circuitbreaker (5), clickhouse (26 unit + 17 integration), config (34), filter (26), nginx (27).
 
 ## CI/CD
 

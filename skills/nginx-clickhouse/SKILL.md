@@ -30,10 +30,10 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 - `clickhouse.port` is the native port (9000, or 9440 with TLS), not HTTP 8123.
 - `nginx.log_format` must match the format that the site's `access_log` uses, character for character.
 - In text formats, put `$upstream_*` variables in quotes, in NGINX too: `"$upstream_response_time"`. They can hold several values, such as `0.900, 0.400`. Without quotes only the first is read, and no error is shown.
-- Map `$time_local` to a `DateTime` column. `$time_iso8601` values are rejected.
+- Map `$time_local` or `$time_iso8601` to a `DateTime` column. Before v1.0.23, `$time_iso8601` values were rejected there.
 
 **Time zones**
-- `$time_local` is stored as the exact moment, using the offset in the log. ClickHouse shows it in the time zone of the column or the server.
+- Times are stored as the exact moment, using the offset in the log. ClickHouse shows it in the time zone of the column or the server.
 - Before v1.0.23 the offset was ignored, and the time was read in the time zone nginx-clickhouse ran in (UTC in the Docker image). Rows stored by an older version can be shifted.
 
 **What the checks can't show**

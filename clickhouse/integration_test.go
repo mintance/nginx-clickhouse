@@ -255,6 +255,30 @@ func TestIntegrationRejectedIPv6DoesNotBlockRows(t *testing.T) {
 	}
 }
 
+func TestIntegrationTimeISO8601(t *testing.T) {
+	createIntegrationTable(t, "time_iso8601", "Time DateTime, Text String")
+	client := customClient("time_iso8601", map[string]string{"Time": "time_iso8601", "Text": "time_iso8601"})
+	defer client.Close()
+	logged := "2026-11-03T10:00:00+02:00"
+	rejected, err := client.Save(logEntries(t, map[string]string{"time_iso8601": logged}))
+	if err != nil || rejected != 0 {
+		t.Fatalf("Save: rejected=%d err=%v", rejected, err)
+	}
+	c, err := clickhouse.Open(testConnOpts("test_nginx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var unix uint32
+	var text string
+	if err := c.QueryRow(context.Background(), "SELECT toUnixTimestamp(Time), Text FROM time_iso8601").Scan(&unix, &text); err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2026, time.November, 3, 8, 0, 0, 0, time.UTC).Unix(); int64(unix) != want || text != logged {
+		t.Errorf("stored %d and %q, want %d and %q", unix, text, want, logged)
+	}
+}
+
 func TestIntegrationUpstreamAndMissingValues(t *testing.T) {
 	createIntegrationTable(t, "upstream_values", "TimeLocal DateTime, Response Float32, Connect Nullable(Float32), UpstreamStatus UInt16")
 	client := customClient("upstream_values", map[string]string{"TimeLocal": "time_local", "Response": "upstream_response_time", "Connect": "upstream_connect_time", "UpstreamStatus": "upstream_status"})

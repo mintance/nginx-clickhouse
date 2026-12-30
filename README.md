@@ -305,7 +305,7 @@ TTL TimeLocal + INTERVAL 180 DAY                          -- adjust retention as
 SETTINGS ttl_only_drop_parts = 1;                         -- drop whole parts, not row-by-row
 ```
 
-Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. `$time_local` keeps its UTC offset, so times are right even if NGINX, nginx-clickhouse and ClickHouse use different time zones; ClickHouse shows them in the column's or the server's time zone. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
+Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. `$time_local` and `$time_iso8601` keep their UTC offset, so times are right even if NGINX, nginx-clickhouse and ClickHouse use different time zones; ClickHouse shows them in the column's or the server's time zone. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
 
 ## Prometheus Metrics
 

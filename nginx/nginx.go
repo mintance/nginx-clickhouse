@@ -54,6 +54,13 @@ func ConvertField(key, value string) (any, error) {
 		}
 		return t, nil
 
+	case "time_iso8601":
+		t, err := time.Parse(time.RFC3339, value)
+		if err != nil {
+			return nil, err
+		}
+		return t, nil
+
 	case "bytes_sent", "connections_waiting", "connections_active",
 		"status", "connection", "request_length", "body_bytes_sent":
 		n, err := ParseNumber(key, value)

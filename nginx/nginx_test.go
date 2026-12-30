@@ -41,6 +41,17 @@ func TestParseFieldTimeLocal(t *testing.T) {
 	}
 }
 
+func TestConvertFieldTimeISO8601(t *testing.T) {
+	result, err := ConvertField("time_iso8601", "2018-11-04T12:30:45+02:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := result.(time.Time)
+	if want := time.Date(2018, time.November, 4, 10, 30, 45, 0, time.UTC); !ok || !got.Equal(want) {
+		t.Errorf("got %v, want %v", result, want)
+	}
+}
+
 func TestConvertFieldTimeLocalKeepsOffset(t *testing.T) {
 	result, err := ConvertField("time_local", "04/Nov/2018:12:30:45 +0200")
 	if err != nil {
@@ -293,7 +304,7 @@ func TestParseJSONLineRejectsNonObjects(t *testing.T) {
 }
 
 func TestConvertFieldRejectsBadNumbers(t *testing.T) {
-	for _, f := range [][2]string{{"status", "abc"}, {"status", "200.5"}, {"request_time", "fast"}, {"time_local", "yesterday"}} {
+	for _, f := range [][2]string{{"status", "abc"}, {"status", "200.5"}, {"request_time", "fast"}, {"time_local", "yesterday"}, {"time_iso8601", "2026-11-03 10:00:00"}} {
 		if v, err := ConvertField(f[0], f[1]); err == nil {
 			t.Errorf("%s=%q: got %#v, want an error", f[0], f[1], v)
 		}
