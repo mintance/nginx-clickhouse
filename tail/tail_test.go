@@ -288,3 +288,264 @@ func TestIsRotated(t *testing.T) {
 		}
 	}
 }
+
+// A restart must skip compressed and stale rotations after the saved file disappears.
+func TestResumeAfterTwoRotations(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	writeFile(t, path, "a\n")
+	setAge(t, path, 4*time.Hour)
+	pos := expect(t, start(t, Config{Path: path}), "a")
+	writeFile(t, filepath.Join(dir, "access.log.3"), "stale\n")
+	setAge(t, filepath.Join(dir, "access.log.3"), 5*time.Hour)
+	writeFile(t, filepath.Join(dir, "access.log.2.gz"), "compressed\n")
+	setAge(t, filepath.Join(dir, "access.log.2.gz"), 2*time.Hour)
+	writeFile(t, filepath.Join(dir, "access.log.1"), "b\n")
+	setAge(t, filepath.Join(dir, "access.log.1"), time.Hour)
+	writeFile(t, path, "c\n")
+	expect(t, start(t, Config{Path: path, Resume: pos}), "b", "c")
+}
+
+// An empty start position must use file ages to find the rotated content first.
+func TestResumeFromEmptyStartAfterRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	writeFile(t, path, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	_, pos, err := Start(ctx, Config{Path: path})
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "access.log.2"), "stale\n")
+	setAge(t, filepath.Join(dir, "access.log.2"), time.Hour)
+	writeFile(t, filepath.Join(dir, "access.log.1"), "rotated\n")
+	writeFile(t, path, "current\n")
+	expect(t, start(t, Config{Path: path, Resume: pos}), "rotated", "current")
+}
+
+// A zero offset in an old nonempty file still resumes from the start of its rotation.
+func TestResumeAtZeroOffsetAfterRotation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	writeFile(t, path, "old\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	_, pos, err := Start(ctx, Config{Path: path})
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setAge(t, path, time.Hour)
+	rename(t, path, path+".1")
+	writeFile(t, path, "new\n")
+	expect(t, start(t, Config{Path: path, Resume: pos}), "old", "new")
+}
+
+func manualTailer(t *testing.T, path string) *tailer {
+	t.Helper()
+	tail := &tailer{cfg: Config{Path: path, PollInterval: 5 * time.Millisecond, RotateWait: 50 * time.Millisecond}, lines: make(chan Line, 10)}
+	if err := tail.open(checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if tail.file != nil {
+			tail.file.Close()
+		}
+	})
+	return tail
+}
+
+func stepLines(t *testing.T, tail *tailer, want ...string) {
+	t.Helper()
+	if _, err := tail.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range want {
+		select {
+		case line := <-tail.lines:
+			if line.Text != text {
+				t.Fatalf("got %q, want %q", line.Text, text)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing line %q", text)
+		}
+	}
+	select {
+	case line := <-tail.lines:
+		t.Fatalf("unexpected line %q", line.Text)
+	default:
+	}
+}
+
+// A truncate and regrow between polls must never splice old and new bytes into a line.
+func TestTruncateAndRegrowBetweenSteps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "old-long\n")
+	tail := manualTailer(t, path)
+	stepLines(t, tail, "old-long")
+	writeFile(t, path, "fresh whole line\n")
+	if _, err := tail.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stepLines(t, tail, "fresh whole line")
+}
+
+// Copytruncate recovery must deliver copied unread lines before new file lines.
+func TestCopyTruncateBetweenSteps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "first\n")
+	tail := manualTailer(t, path)
+	stepLines(t, tail, "first")
+	writeFile(t, path+".1", "first\ncopy unread\n")
+	writeFile(t, path, "new whole line\n")
+	if _, err := tail.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tail.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case line := <-tail.lines:
+		if line.Text != "copy unread" {
+			t.Fatalf("got %q, want copy unread", line.Text)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing copied line")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if _, err := tail.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tail.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case line := <-tail.lines:
+		if line.Text != "new whole line" {
+			t.Fatalf("got %q, want new whole line", line.Text)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing new line")
+	}
+}
+
+// A failed descriptor is reopened at its saved offset, including after rename rotation.
+func TestStepRecoversFromClosedFile(t *testing.T) {
+	for _, rotated := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same", true: "rotated"}[rotated], func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "access.log")
+			writeFile(t, path, "a\n")
+			tail := manualTailer(t, path)
+			stepLines(t, tail, "a")
+			appendFile(t, path, "b\n")
+			if rotated {
+				rename(t, path, path+".1")
+				writeFile(t, path, "c\n")
+			} else {
+				appendFile(t, path, "c\n")
+			}
+			if err := tail.file.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tail.step(context.Background()); err == nil {
+				t.Fatal("step with closed file succeeded")
+			}
+			if _, err := tail.step(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if rotated {
+				select {
+				case line := <-tail.lines:
+					if line.Text != "b" {
+						t.Fatalf("got %q, want b", line.Text)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing rotated line")
+				}
+				time.Sleep(60 * time.Millisecond)
+				if _, err := tail.step(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tail.step(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case line := <-tail.lines:
+					if line.Text != "c" {
+						t.Fatalf("got %q, want c", line.Text)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing current line")
+				}
+			} else {
+				stepLines(t, tail, "b", "c")
+			}
+		})
+	}
+}
+
+// A broken tailer must retry a missing path and continue when it returns.
+func TestStepRecoversWhenPathReturns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "a\n")
+	tail := manualTailer(t, path)
+	stepLines(t, tail, "a")
+	tail.file.Close()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tail.step(context.Background()); err == nil {
+		t.Fatal("step with missing path succeeded")
+	}
+	writeFile(t, path, "b\n")
+	stepLines(t, tail, "b")
+}
+
+// New unread rotations must be discovered even when the current log stays empty.
+func TestResumeFindsRotationWithoutNewTraffic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "access.log")
+	writeFile(t, path, "old\nend\n")
+	pos := expect(t, start(t, Config{Path: path}), "old", "end")
+	rename(t, path, path+".2")
+	setAge(t, path+".2", 2*time.Hour)
+	writeFile(t, path+".1", "unread\n")
+	setAge(t, path+".1", time.Hour)
+	writeFile(t, path, "")
+	expect(t, start(t, Config{Path: path, Resume: pos}), "unread")
+}
+
+// Sequence numbers must remain increasing across rotations and restarts.
+func TestSeqContinuesAcrossRotationAndResume(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "a\n")
+	p1 := expect(t, start(t, Config{Path: path}), "a")
+	rename(t, path, path+".1")
+	writeFile(t, path, "b\n")
+	p2 := expect(t, start(t, Config{Path: path, Resume: p1}), "b")
+	if p2.Seq <= p1.Seq {
+		t.Fatalf("Seq did not increase: %d then %d", p1.Seq, p2.Seq)
+	}
+	appendFile(t, path, "c\n")
+	p3 := expect(t, start(t, Config{Path: path, Resume: p2}), "c")
+	if p3.Seq <= p2.Seq {
+		t.Fatalf("Seq did not increase after resume: %d then %d", p2.Seq, p3.Seq)
+	}
+}
+
+// An unreadable rotated file must not block reading the current log.
+func TestUnreadableRotationIsSkipped(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode 000 files")
+	}
+	path := filepath.Join(t.TempDir(), "access.log")
+	writeFile(t, path, "a\n")
+	pos := expect(t, start(t, Config{Path: path}), "a")
+	rename(t, path, path+".1")
+	if err := os.Chmod(path+".1", 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path+".1", 0o644) })
+	writeFile(t, path, "current\n")
+	expect(t, start(t, Config{Path: path, Resume: pos}), "current")
+}

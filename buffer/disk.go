@@ -19,9 +19,10 @@ const maxSegmentBytes = 10 * 1024 * 1024 // 10 MB per segment
 const segmentPrefix = "segment-"
 const segmentSuffix = ".log"
 
-// positionMark starts a stored line that has a position: mark, file, ":",
-// offset, tab, line. NGINX escapes control characters, so a log line can't start
-// with it. Lines without a position, also from older versions, are stored as is.
+// positionMark starts a stored line that has a position: mark, file, head,
+// offset, seq and mod time separated by ":", tab, line. NGINX escapes control
+// characters, so a log line can't start with it. Lines without a position, also
+// from older versions, are stored as is.
 const positionMark = "\x1e"
 
 // ErrBufferInUse means that another process uses the buffer directory. Sharing
@@ -73,19 +74,24 @@ func NewDiskBuffer(dir string, maxBytes int64) (*DiskBuffer, error) {
 		return nil, fmt.Errorf("listing existing segments: %w", err)
 	}
 
-	// Estimate line count and current bytes from existing segments.
+	// Count readable lines and keep unreadable segments for recovery.
 	for _, seg := range segments {
 		info, err := os.Stat(seg)
 		if err != nil {
 			continue
 		}
-		b.currentBytes += info.Size()
-
-		// Count lines for the line count estimate.
 		lines, last, err := readSegment(seg)
 		if err != nil {
+			b.currentBytes += info.Size()
 			continue
 		}
+		if len(lines) == 0 {
+			// A crash cut off its only line. If it can't be removed, Commit
+			// tries again.
+			_ = b.removeSegments(append(b.undeleted, seg))
+			continue
+		}
+		b.currentBytes += info.Size()
 		b.lineCount += len(lines)
 		if !last.IsZero() {
 			b.last = last
@@ -130,8 +136,8 @@ func (b *DiskBuffer) Write(line string, pos checkpoint.Position) error {
 
 	n, err := b.currentFile.Write(data)
 	if err != nil {
-		b.removePartialLine(int64(n))
-		return fmt.Errorf("writing to segment: %w", err)
+		removeErr := b.removePartialLine(int64(n))
+		return errors.Join(fmt.Errorf("writing to segment: %w", err), removeErr)
 	}
 	b.currentBytes += int64(n)
 	b.lineCount++
@@ -144,23 +150,25 @@ func (b *DiskBuffer) Write(line string, pos checkpoint.Position) error {
 // removePartialLine removes the n bytes of a failed write from the current
 // segment. If that fails too, the next line goes to a new segment. The caller
 // must hold b.mu.
-func (b *DiskBuffer) removePartialLine(n int64) {
+func (b *DiskBuffer) removePartialLine(n int64) error {
 	if n == 0 {
-		return
+		return nil
 	}
 	end, err := b.currentFile.Seek(-n, io.SeekCurrent)
 	if err == nil {
 		err = b.currentFile.Truncate(end)
 	}
 	if err != nil {
-		b.currentFile.Close()
+		closeErr := b.currentFile.Close()
 		b.currentFile = nil
+		return errors.Join(err, closeErr)
 	}
+	return nil
 }
 
 // Take implements Buffer. A batch has at least one segment, and more only up to
-// the size of a full one, so that a large buffer isn't loaded at once. The segment files are kept until Commit, so the lines
-// survive a crash while they are being saved.
+// the size of a full one, so that a large buffer isn't loaded at once. Segment
+// files stay until Commit so the lines survive a crash while being saved.
 func (b *DiskBuffer) Take() (*Batch, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -207,6 +215,10 @@ func (b *DiskBuffer) Take() (*Batch, error) {
 		}
 	}
 	if len(lines) == 0 {
+		if len(taken) > 0 {
+			_ = b.removeSegments(append(b.undeleted, taken...))
+			b.currentBytes = max(0, b.currentBytes-takenBytes)
+		}
 		return nil, nil
 	}
 
@@ -224,18 +236,25 @@ func (b *DiskBuffer) Commit() error {
 	if b.pending == nil {
 		return nil
 	}
+	err := b.removeSegments(append(b.undeleted, b.pendingSegments...))
+	b.lineCount -= len(b.pending.Lines)
+	b.currentBytes -= b.pendingBytes
+	b.pending, b.pendingSegments, b.pendingBytes = nil, nil, 0
+	return err
+}
+
+// removeSegments deletes segments and remembers any that could not be removed.
+// The caller must hold b.mu.
+func (b *DiskBuffer) removeSegments(segments []string) error {
 	var errs []error
 	var undeleted []string
-	for _, seg := range append(b.undeleted, b.pendingSegments...) {
+	for _, seg := range segments {
 		if err := os.Remove(seg); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 			undeleted = append(undeleted, seg)
 		}
 	}
 	b.undeleted = undeleted
-	b.lineCount -= len(b.pending.Lines)
-	b.currentBytes -= b.pendingBytes
-	b.pending, b.pendingSegments, b.pendingBytes = nil, nil, 0
 	return errors.Join(errs...)
 }
 
@@ -305,7 +324,7 @@ func encodeLine(line string, pos checkpoint.Position) string {
 	if pos.IsZero() {
 		return line + "\n"
 	}
-	return positionMark + pos.File + ":" + strconv.FormatInt(pos.Offset, 10) + "\t" + line + "\n"
+	return fmt.Sprintf("%s%s:%d:%d:%d:%d\t%s\n", positionMark, pos.File, pos.Head, pos.Offset, pos.Seq, pos.ModTime, line)
 }
 
 // decodeLine reverses encodeLine for a line without its line break.
@@ -314,13 +333,19 @@ func decodeLine(s string) (string, checkpoint.Position) {
 	if !ok {
 		return s, checkpoint.Position{}
 	}
-	head, line, ok := strings.Cut(rest, "\t")
-	file, num, ok2 := strings.Cut(head, ":")
-	offset, err := strconv.ParseInt(num, 10, 64)
-	if !ok || !ok2 || err != nil {
+	header, line, ok := strings.Cut(rest, "\t")
+	fields := strings.Split(header, ":")
+	if !ok || len(fields) != 5 {
 		return s, checkpoint.Position{}
 	}
-	return line, checkpoint.Position{File: file, Offset: offset}
+	head, errHead := strconv.Atoi(fields[1])
+	offset, errOffset := strconv.ParseInt(fields[2], 10, 64)
+	seq, errSeq := strconv.ParseInt(fields[3], 10, 64)
+	modTime, errModTime := strconv.ParseInt(fields[4], 10, 64)
+	if errHead != nil || errOffset != nil || errSeq != nil || errModTime != nil {
+		return s, checkpoint.Position{}
+	}
+	return line, checkpoint.Position{File: fields[0], Head: head, Offset: offset, Seq: seq, ModTime: modTime}
 }
 
 // segmentName returns a zero-padded segment file name for the given counter.

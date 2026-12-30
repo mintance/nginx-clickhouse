@@ -584,6 +584,105 @@ func TestDiskBufferTabsAndColons(t *testing.T) {
 	}
 }
 
+func TestDiskBufferPositionRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	want := checkpoint.Position{File: "log-1", Head: 23, Offset: 456, Seq: 789, ModTime: 1234567890}
+	b, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Write("line", want); err != nil {
+		t.Fatal(err)
+	}
+	if got, pos := decodeLine(strings.TrimSuffix(encodeLine("line", want), "\n")); got != "line" || pos != want {
+		t.Errorf("decodeLine() = %q, %+v; want line, %+v", got, pos, want)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err = NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	batch, err := b.Take()
+	if err != nil || batch == nil {
+		t.Fatalf("Take() after reopen = %v, %v; want batch", batch, err)
+	}
+	if batch.Position != want {
+		t.Errorf("Batch.Position = %+v, want %+v", batch.Position, want)
+	}
+}
+
+func TestDiskBufferMalformedPositionHeader(t *testing.T) {
+	line := positionMark + "log:not-a-head:4:5:6\tplain"
+	got, pos := decodeLine(line)
+	if got != line || !pos.IsZero() {
+		t.Errorf("decodeLine() = %q, %+v; want unchanged line and zero position", got, pos)
+	}
+}
+
+func TestDiskBufferDropsEmptySegmentOnOpen(t *testing.T) {
+	dir := t.TempDir()
+	cutOff := positionMark + "log:1:2:3:4\tcut off"
+	path := filepath.Join(dir, segmentName(0))
+	if err := os.WriteFile(path, []byte(cutOff), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewDiskBuffer(dir, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("empty segment still exists, stat error = %v", err)
+	}
+	if err := b.Write("fresh", checkpoint.Position{}); err != nil {
+		t.Fatalf("Write after reopening: %v", err)
+	}
+}
+
+func TestDiskBufferTakeDropsEmptySegment(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewDiskBuffer(dir, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	path := filepath.Join(dir, segmentName(0))
+	cutOff := positionMark + "log:1:2:3:4\tcut off"
+	if err := os.WriteFile(path, []byte(cutOff), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := b.Take()
+	if err != nil || batch != nil {
+		t.Fatalf("Take() = %v, %v; want nil", batch, err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("empty segment still exists, stat error = %v", err)
+	}
+	if err := b.Write("fresh", checkpoint.Position{}); err != nil {
+		t.Fatalf("Write after Take: %v", err)
+	}
+}
+
+func TestDiskBufferDoesNotDeleteUnreadableSegment(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, segmentName(0))
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		t.Errorf("unreadable segment stat = %v, %v; want existing directory", info, err)
+	}
+}
+
 // Saved lines must not come back if their segment can't be deleted.
 func TestDiskBufferUndeletedSegment(t *testing.T) {
 	if os.Getuid() == 0 {
@@ -664,7 +763,9 @@ func TestDiskBufferRemovePartialLine(t *testing.T) {
 	if _, err := b.currentFile.WriteString("part"); err != nil {
 		t.Fatal(err)
 	}
-	b.removePartialLine(4)
+	if err := b.removePartialLine(4); err != nil {
+		t.Fatal(err)
+	}
 	if err := b.Write("b", checkpoint.Position{}); err != nil {
 		t.Fatal(err)
 	}
@@ -674,6 +775,23 @@ func TestDiskBufferRemovePartialLine(t *testing.T) {
 	}
 	if n := len(b.pendingSegments); n != 1 {
 		t.Errorf("got %d segments, want 1", n)
+	}
+}
+
+func TestDiskBufferRemovePartialLineReportsClosedFile(t *testing.T) {
+	b, err := NewDiskBuffer(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Write("a", checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.currentFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.removePartialLine(1); err == nil {
+		t.Error("removePartialLine() on closed file returned nil")
 	}
 }
 

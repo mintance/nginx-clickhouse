@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -101,11 +102,13 @@ func updateUACacheMetrics() {
 const maxRejectedRowLogs = 5
 
 // Client manages the ClickHouse connection with automatic reconnection
-// and retry logic.
+// and retry logic. healthy holds the last known reachability result so
+// probes can answer without waiting on mu.
 type Client struct {
-	cfg  *config.Config
-	conn driver.Conn
-	mu   sync.Mutex
+	cfg     *config.Config
+	conn    driver.Conn
+	mu      sync.Mutex
+	healthy atomic.Bool
 }
 
 // NewClient creates a Client for the given configuration. The actual
@@ -122,6 +125,8 @@ func (c *Client) Save(entries []nginx.LogEntry) (rejected int, err error) {
 // SaveBatch batch-inserts valid parsed log entries into ClickHouse. Rows that
 // fail type conversion or validation are skipped and counted as rejected.
 // Transient insert failures are retried using the retry configuration in cfg.
+// A successful insert marks the client healthy; a final connection or insert
+// failure marks it unhealthy. An empty input does not change that state.
 //
 // A failed insert may have been stored if only the reply was lost. If token is
 // set, tables with a deduplication window ignore a repeated insert with the same
@@ -233,27 +238,43 @@ func (c *Client) SaveBatch(entries []nginx.LogEntry, token string) (rejected int
 			c.resetConn()
 			return fmt.Errorf("send batch: %w", err)
 		}
+		c.healthy.Store(true)
 		updateUACacheMetrics()
 		return nil
 	})
+	if err != nil {
+		c.healthy.Store(false)
+	}
 	return rejected, err
 }
+
+// dialTimeout caps the driver's TCP dial. The dial ignores the caller's
+// context, so without this a hung Healthy probe can block for 30s.
+const dialTimeout = 10 * time.Second
 
 // healthTimeout limits how long Healthy waits for ClickHouse.
 const healthTimeout = 5 * time.Second
 
 // Healthy reports whether the client can reach ClickHouse. It connects if there
 // is no connection yet, for example because nothing was logged so far.
+// If the connection mutex is already held (an insert or another probe), it
+// returns the last known result instead of waiting.
 func (c *Client) Healthy() bool {
-	c.mu.Lock()
+	if !c.mu.TryLock() {
+		return c.healthy.Load()
+	}
 	defer c.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	defer cancel()
+	var ok bool
 	if c.conn == nil {
-		return c.connect(ctx) == nil
+		ok = c.connect(ctx) == nil
+	} else {
+		ok = c.conn.Ping(ctx) == nil
 	}
-	return c.conn.Ping(ctx) == nil
+	c.healthy.Store(ok)
+	return ok
 }
 
 // Close closes the underlying ClickHouse connection if one is open.
@@ -288,6 +309,7 @@ func (c *Client) connect(ctx context.Context) error {
 			Username: c.cfg.ClickHouse.Credentials.User,
 			Password: c.cfg.ClickHouse.Credentials.Password,
 		},
+		DialTimeout: dialTimeout,
 	}
 
 	if c.cfg.ClickHouse.TLS {

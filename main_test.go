@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/mintance/nginx-clickhouse/buffer"
 	"github.com/mintance/nginx-clickhouse/checkpoint"
+	"github.com/mintance/nginx-clickhouse/clickhouse"
 	configParser "github.com/mintance/nginx-clickhouse/config"
 	"github.com/mintance/nginx-clickhouse/filter"
 	"github.com/mintance/nginx-clickhouse/nginx"
@@ -263,6 +265,105 @@ func TestCheckpointBuffer(t *testing.T) {
 		if got, err := store.Load(); err != nil || got != tt.want || buf.Len() != 0 {
 			t.Errorf("%s: got %+v, err=%v, Len=%d, want %+v", tt.logPath, got, err, buf.Len(), tt.want)
 		}
+	}
+}
+
+func resetFlushState(t *testing.T) {
+	t.Helper()
+	prepared = preparedBatch{}
+	totals = lineTotals{}
+	saveFailed.Store(false)
+	t.Cleanup(func() {
+		prepared = preparedBatch{}
+		totals = lineTotals{}
+		saveFailed.Store(false)
+	})
+}
+
+// Reusing a failed batch keeps its sampled rows stable across retries.
+func TestFlushBatchKeepsPreparedEntries(t *testing.T) {
+	resetFlushState(t)
+	cfg := &configParser.Config{}
+	cfg.ClickHouse.Host = "127.0.0.1"
+	cfg.ClickHouse.Port = "1"
+	cfg.ClickHouse.Columns = map[string]string{"Status": "status"}
+	cfg.Settings.Retry.MaxRetries = 1
+	client := clickhouse.NewClient(cfg)
+	buf := buffer.NewMemoryBuffer(256)
+	for i := range 200 {
+		line, err := json.Marshal(map[string]int{"status": 200 + i%2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := buf.Write(string(line), checkpoint.Position{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fc, err := filter.NewChain([]configParser.FilterRule{{Expr: "status >= 200", Action: "drop", SampleRate: 0.5}}, []string{"status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := flushBatch(buf, nil, client, nil, fc); ok || n != 200 {
+		t.Fatalf("first flushBatch = (%d, %v), want (200, false)", n, ok)
+	}
+	first := append([]nginx.LogEntry(nil), prepared.entries...)
+	if len(first) == 0 {
+		t.Fatal("sample unexpectedly dropped every entry")
+	}
+	if n, ok := flushBatch(buf, nil, client, nil, fc); ok || n != 200 {
+		t.Fatalf("second flushBatch = (%d, %v), want (200, false)", n, ok)
+	}
+	if !reflect.DeepEqual(prepared.entries, first) {
+		t.Fatal("prepared entries changed after retry")
+	}
+	if buf.Len() != 200 {
+		t.Fatalf("buffer Len() = %d, want 200", buf.Len())
+	}
+}
+
+// Successful filtered batches commit and clear their prepared cache.
+func TestFlushBatchClearsPreparedAfterFilteredCommit(t *testing.T) {
+	resetFlushState(t)
+	buf := buffer.NewMemoryBuffer(2)
+	if err := buf.Write(`{"status":200}`, checkpoint.Position{}); err != nil {
+		t.Fatal(err)
+	}
+	fc, err := filter.NewChain([]configParser.FilterRule{{Expr: "status == 200", Action: "drop"}}, []string{"status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := flushBatch(buf, nil, nil, nil, fc); !ok || n != 1 {
+		t.Fatalf("flushBatch = (%d, %v), want (1, true)", n, ok)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("buffer Len() = %d, want 0", buf.Len())
+	}
+	if prepared.token != "" || len(prepared.entries) != 0 || prepared.parseErrs != 0 {
+		t.Fatalf("prepared = %+v, want empty", prepared)
+	}
+}
+
+// Disk buffers default checkpoints into their own directory; memory buffers need no store.
+func TestOpenCheckpointDefaultsForDiskBuffer(t *testing.T) {
+	diskPath := t.TempDir()
+	cfg := &configParser.Config{}
+	cfg.Settings.Buffer.Type = "disk"
+	cfg.Settings.Buffer.DiskPath = diskPath
+	cfg.Settings.LogPath = filepath.Join(diskPath, "access.log")
+	store, pos := openCheckpoint(cfg)
+	if store == nil || !pos.IsZero() {
+		t.Fatalf("openCheckpoint() = (%v, %+v), want store and zero position", store, pos)
+	}
+	want := checkpoint.Position{File: "file-id", Head: 3, Offset: 9, Seq: 12, ModTime: 34}
+	if err := store.Save(want); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(diskPath, "checkpoint.json")); err != nil {
+		t.Fatalf("default checkpoint missing: %v", err)
+	}
+	cfg.Settings.Buffer.Type = "memory"
+	if store, pos := openCheckpoint(cfg); store != nil || !pos.IsZero() {
+		t.Fatalf("memory openCheckpoint() = (%v, %+v), want nil and zero", store, pos)
 	}
 }
 

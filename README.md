@@ -432,7 +432,9 @@ The directory must be writable and persistent (use a volume in Docker or Kuberne
 
 While running, nginx-clickhouse follows the log file through rotation and truncation. If the log was rotated while the service was down, it looks next to the log for the old file by content (names such as `access.log.1` or `access-20261230.log`), finishes it, then reads the current file.
 
-If the log was rotated several times while the service was down or reading was paused, the files in between are read too, oldest first. They need names like `access.log.1` or `access-20261230.log`. Compressed files are skipped with a warning; use logrotate `delaycompress`, and import what was skipped with `-stdin`.
+If the log was rotated several times while the service was down or reading was paused, the files in between are read too, oldest first. They need names like `access.log.1` or `access-20261230.log`. Compressed files are skipped with a warning; use logrotate `delaycompress`, and import what was skipped with `-stdin`. If the file read before is gone, reading continues with the oldest file written after it.
+
+If reading fails, for example on a network drive, it is retried with growing pauses of up to 30 seconds, and the log file is opened again at the same position.
 
 ### Circuit Breaker
 
@@ -591,7 +593,7 @@ Monitor `nginx_clickhouse_lines_filtered_total` to track how many entries are be
 - `200 OK` — ClickHouse is reachable
 - `503 Service Unavailable` — ClickHouse is unreachable
 
-`/healthz` connects to ClickHouse if there is no connection yet, so it does not return 503 before the first insert.
+`/healthz` connects to ClickHouse if there is no connection yet, so it does not return 503 before the first insert. While an insert is running, it returns the last known result.
 
 Use `/livez` for the liveness probe and `/healthz` for the readiness probe:
 

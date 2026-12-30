@@ -56,6 +56,18 @@ var (
 // saveFailed is set while the oldest batch in the buffer could not be saved.
 var saveFailed atomic.Bool
 
+// prepared is the batch that is being saved. The caller must hold flushMu.
+var prepared preparedBatch
+
+// preparedBatch holds the rows of a batch, so that all attempts to save it send
+// the same ones. Sampling again could select others, which ClickHouse would
+// ignore because of the token, or none at all.
+type preparedBatch struct {
+	token     string
+	entries   []nginx.LogEntry
+	parseErrs int
+}
+
 // lineTotals counts what happened to the lines read. Lines of a failed save stay
 // in the buffer, so they are not counted until a later flush settles them.
 type lineTotals struct {
@@ -241,7 +253,8 @@ func main() {
 		if store != nil {
 			buf = checkpointBuffer{Buffer: buf, store: store, logPath: cfg.Settings.LogPath}
 		}
-		if !buffered.IsZero() {
+		// The buffer can also have old lines, if it was not used for some time.
+		if !buffered.IsZero() && (resume.IsZero() || buffered.Seq > resume.Seq) {
 			resume = buffered
 		}
 	}
@@ -607,35 +620,14 @@ func flushBatch(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Clie
 
 	logrus.WithField("entries", len(lines)).Info("preparing to save log entries")
 
-	var entries []nginx.LogEntry
-	if parser != nil {
-		entries = nginx.ParseLogs(parser, lines)
-	} else {
-		entries = nginx.ParseJSONLogs(lines)
+	if prepared.token == "" || prepared.token != batch.Token {
+		prepared = prepareBatch(batch, parser, fc)
 	}
-
-	parseErrs := float64(len(lines) - len(entries))
-	if parseErrs > 0 {
-		parseErrors.Add(parseErrs)
-	}
-
-	if fc != nil {
-		before := len(entries)
-		entries = fc.Apply(entries)
-		if dropped := before - len(entries); dropped > 0 {
-			linesFiltered.Add(float64(dropped))
-			logrus.WithFields(logrus.Fields{
-				"before": before,
-				"after":  len(entries),
-			}).Debug("filter applied")
-		}
-	}
-
-	batchSize.Observe(float64(len(entries)))
+	entries, parseErrs := prepared.entries, prepared.parseErrs
 
 	if len(entries) == 0 {
-		totals.parseErrors += int(parseErrs)
-		totals.filtered += len(lines) - int(parseErrs)
+		totals.parseErrors += parseErrs
+		totals.filtered += len(lines) - parseErrs
 		logrus.Debug("all entries filtered, skipping save")
 		commit(buf)
 		saveFailed.Store(false)
@@ -660,8 +652,8 @@ func flushBatch(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Clie
 		saved := len(entries) - rejected
 		totals.saved += saved
 		totals.rejected += rejected
-		totals.parseErrors += int(parseErrs)
-		totals.filtered += len(lines) - int(parseErrs) - len(entries)
+		totals.parseErrors += parseErrs
+		totals.filtered += len(lines) - parseErrs - len(entries)
 		fields := logrus.Fields{"entries": saved}
 		if rejected > 0 {
 			fields["rejected"] = rejected
@@ -679,8 +671,37 @@ func flushBatch(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Clie
 	return len(lines), err == nil
 }
 
+// prepareBatch parses and filters the lines of a batch.
+func prepareBatch(batch *buffer.Batch, parser *nginx.Parser, fc *filter.Chain) preparedBatch {
+	var entries []nginx.LogEntry
+	if parser != nil {
+		entries = nginx.ParseLogs(parser, batch.Lines)
+	} else {
+		entries = nginx.ParseJSONLogs(batch.Lines)
+	}
+
+	parseErrs := len(batch.Lines) - len(entries)
+	parseErrors.Add(float64(parseErrs))
+
+	if fc != nil {
+		before := len(entries)
+		entries = fc.Apply(entries)
+		if dropped := before - len(entries); dropped > 0 {
+			linesFiltered.Add(float64(dropped))
+			logrus.WithFields(logrus.Fields{
+				"before": before,
+				"after":  len(entries),
+			}).Debug("filter applied")
+		}
+	}
+
+	batchSize.Observe(float64(len(entries)))
+	return preparedBatch{token: batch.Token, entries: entries, parseErrs: parseErrs}
+}
+
 // commit removes a finished batch from the buffer.
 func commit(buf buffer.Buffer) {
+	prepared = preparedBatch{}
 	if err := buf.Commit(); err != nil {
 		logrus.WithError(err).Error("can't remove saved lines from the buffer, they may be saved again")
 	}

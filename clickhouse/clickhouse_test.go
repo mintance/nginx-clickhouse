@@ -2,11 +2,13 @@ package clickhouse
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/satyrius/gonx"
 
@@ -56,6 +58,124 @@ func TestHealthyNoConnection(t *testing.T) {
 
 	if client.Healthy() {
 		t.Error("expected Healthy to return false when conn is nil")
+	}
+}
+
+func TestHealthyReturnsCachedWhenLocked(t *testing.T) {
+	for _, want := range []bool{true, false} {
+		name := "false"
+		if want {
+			name = "true"
+		}
+		t.Run(name, func(t *testing.T) {
+			client := NewClient(&config.Config{})
+			client.healthy.Store(want)
+			client.mu.Lock()
+			defer client.mu.Unlock()
+
+			done := make(chan bool, 1)
+			go func() { done <- client.Healthy() }()
+			select {
+			case got := <-done:
+				if got != want {
+					t.Errorf("got %v, want cached %v", got, want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Healthy blocked while mutex held")
+			}
+		})
+	}
+}
+
+// Healthy calls must not pile up behind one that waits for a server that accepts
+// connections and never answers.
+func TestHealthyConcurrentAgainstSilentListener(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	release := make(chan struct{}) // ends the one real probe before its timeout
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				<-release
+				conn.Close()
+			}()
+		}
+	}()
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.ClickHouse.Host = "127.0.0.1"
+	cfg.ClickHouse.Port = portStr
+	client := NewClient(cfg)
+
+	const n = 8
+	done := make(chan bool, n)
+	for range n {
+		go func() { done <- client.Healthy() }()
+	}
+
+	// All but one should return the cached value without waiting on the probe.
+	quickDeadline := time.After(2 * time.Second)
+	quick := 0
+	var results []bool
+	for quick < n-1 {
+		select {
+		case got := <-done:
+			results = append(results, got)
+			quick++
+		case <-quickDeadline:
+			t.Fatalf("only %d of %d Healthy calls returned quickly", quick, n)
+		}
+	}
+	close(release)
+
+	select {
+	case got := <-done:
+		results = append(results, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("last Healthy did not finish")
+	}
+
+	for i, got := range results {
+		if got {
+			t.Errorf("result[%d]: expected false", i)
+		}
+	}
+}
+
+func TestSaveBatchSetsHealthyFalseOnFailure(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.ClickHouse.Host = "127.0.0.1"
+	cfg.ClickHouse.Port = "1"
+	cfg.ClickHouse.Columns = map[string]string{"RemoteAddr": "remote_addr"}
+	cfg.Settings.Retry.MaxRetries = 1
+
+	client := NewClient(cfg)
+	client.healthy.Store(true)
+
+	parser := gonx.NewParser(`$remote_addr`)
+	entry, err := parser.ParseString(`192.168.1.1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = client.SaveBatch([]nginx.LogEntry{entry}, "")
+	if err == nil {
+		t.Fatal("expected SaveBatch to fail")
+	}
+	if client.healthy.Load() {
+		t.Error("expected healthy to be false after failed SaveBatch")
 	}
 }
 

@@ -16,8 +16,17 @@ type Position struct {
 	// File identifies the log file by its content, so it stays the same when the
 	// file is renamed or copied by log rotation. It has no spaces.
 	File string `json:"file"`
+	// Head is how many bytes at the start of the file File was made from. It is 0
+	// if the file was empty, so that File says nothing.
+	Head int `json:"head"`
 	// Offset is the number of bytes up to and including the line.
 	Offset int64 `json:"offset"`
+	// Seq counts the bytes read from all files of the log so far. Of two
+	// positions, the one with the higher Seq was read later.
+	Seq int64 `json:"seq"`
+	// ModTime is when the file was last seen to change, in Unix nanoseconds. Files
+	// that follow it were written later.
+	ModTime int64 `json:"mod_time"`
 }
 
 // IsZero reports whether the position is unknown.
@@ -27,6 +36,7 @@ func (p Position) IsZero() bool { return p == Position{} }
 type Store struct {
 	path    string
 	logPath string
+	lastSeq int64 // of the saved position
 }
 
 type state struct {
@@ -67,12 +77,18 @@ func (s *Store) Load() (Position, error) {
 	if st.LogPath != s.logPath {
 		return Position{}, nil
 	}
+	s.lastSeq = st.Seq
 	return st.Position, nil
 }
 
 // Save replaces the saved position. A crash leaves either the old or the new
-// one, never a partial file.
+// one, never a partial file. It ignores a position before the saved one, such as
+// that of old lines left in a disk buffer: going back would store all lines since
+// then again.
 func (s *Store) Save(p Position) error {
+	if p.Seq < s.lastSeq {
+		return nil
+	}
 	data, err := json.Marshal(state{LogPath: s.logPath, Position: p})
 	if err != nil {
 		return fmt.Errorf("encoding checkpoint: %w", err)
@@ -95,5 +111,6 @@ func (s *Store) Save(p Position) error {
 	if err != nil {
 		return fmt.Errorf("writing checkpoint: %w", err)
 	}
+	s.lastSeq = p.Seq
 	return nil
 }

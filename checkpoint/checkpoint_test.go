@@ -148,3 +148,52 @@ func TestStoreSaveLeavesNoTempFiles(t *testing.T) {
 		t.Errorf("directory entries after Save = %v, want [%s]", names, filepath.Base(path))
 	}
 }
+
+// Sequence ordering prevents delayed buffered lines from moving a checkpoint backward.
+func TestStoreSaveIgnoresLowerSeqAndRoundTripsPosition(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "checkpoint.json")
+	store, err := NewStore(path, "/var/log/nginx/access.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := Position{File: "first-file", Head: 17, Offset: 29, Seq: 41, ModTime: 53}
+	if err := store.Save(first); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load()
+	if err != nil || got != first {
+		t.Fatalf("Load() = %+v, %v; want %+v", got, err, first)
+	}
+	lower := Position{File: "older", Head: 2, Offset: 3, Seq: 40, ModTime: 4}
+	if err := store.Save(lower); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || got != first {
+		t.Fatalf("lower Seq replaced checkpoint: %+v, %v", got, err)
+	}
+	equal := Position{File: "replacement", Head: 71, Offset: 83, Seq: 41, ModTime: 97}
+	if err := store.Save(equal); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || got != equal {
+		t.Fatalf("equal Seq did not replace checkpoint: %+v, %v; want %+v", got, err, equal)
+	}
+
+	// A fresh process must load the sequence before deciding whether a save is stale.
+	restarted, err := NewStore(path, "/var/log/nginx/access.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := restarted.Load(); err != nil || got != equal {
+		t.Fatalf("restarted Load() = %+v, %v; want %+v", got, err, equal)
+	}
+	if err := restarted.Save(lower); err != nil {
+		t.Fatal(err)
+	}
+	got, err = restarted.Load()
+	if err != nil || got != equal {
+		t.Fatalf("lower Seq replaced loaded checkpoint: %+v, %v", got, err)
+	}
+}

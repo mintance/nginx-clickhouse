@@ -30,8 +30,8 @@ type Buffer interface {
 	// no position in a log file.
 	Write(line string, pos checkpoint.Position) error
 	// Take returns the oldest buffered lines, or nil if there are none. A large
-	// buffer takes several batches. The lines stay in the buffer until Commit. Without a Commit, the next Take returns the same batch,
-	// without the lines written since.
+	// buffer takes several batches. Lines stay in the buffer until Commit. Without
+	// a Commit, the next Take returns the same batch, without newer lines.
 	Take() (*Batch, error)
 	// Commit removes the batch returned by the last Take.
 	Commit() error
