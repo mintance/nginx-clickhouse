@@ -267,79 +267,85 @@ func main() {
 
 	go flushLoop(cfg, buf, parser, client, cb, filterChain)
 
-	// Guard against concurrent shutdown from signal + EOF.
-	var shutdownOnce sync.Once
-	doShutdown := func() {
-		shutdownOnce.Do(func() {
-			// Held until the process exits, so that no other flush can take
-			// lines out of the buffer after this one.
-			flushMu.Lock()
-			flushLocked(buf, parser, client, cb, filterChain)
-			exitCode := 0
-			if onceMode || stdinMode {
-				logrus.WithFields(logrus.Fields{
-					"saved":        totals.saved,
-					"rejected":     totals.rejected,
-					"parse_errors": totals.parseErrors,
-					"filtered":     totals.filtered,
-					"unsaved":      buf.Len() + totals.dropped,
-				}).Info("import finished")
-				if !totals.importOK(buf.Len()) {
-					exitCode = 1
-				}
-			}
-			client.Close()
-			if closer, ok := buf.(io.Closer); ok {
-				closer.Close()
-			}
-			logrus.Info("shutdown complete")
-			os.Exit(exitCode)
-		})
-	}
-
+	stop := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
-
 	go func() {
 		sig := <-sigCh
 		logrus.WithField("signal", sig.String()).Info("received shutdown signal")
-		if onceMode && !stdinMode {
-			// The rest of the file was not read. Stopping -stdin is normal: it
-			// can be an endless stream.
-			flushMu.Lock()
-			totals.readErrors++
-			flushMu.Unlock()
-		}
-		doShutdown()
+		close(stop)
 	}()
 
-	// Lines left in the disk buffer by a previous run. This comes after the
-	// signal handler is set up, so that a shutdown waits for it.
+	// Lines left in the disk buffer by a previous run. They don't count for
+	// this import: they would hide that none of its own lines were usable.
 	if recovered := buf.Len(); recovered > 0 {
 		logrus.WithField("lines", recovered).Info("replaying recovered log lines")
 		flush(buf, parser, client, cb, filterChain)
+		flushMu.Lock()
+		totals.saved, totals.rejected, totals.parseErrors, totals.filtered = 0, 0, 0, 0
+		flushMu.Unlock()
 	}
 
-	for line := range lines {
-		linesRead.Inc()
-		line = strings.TrimSpace(line)
-		if err := buf.Write(line); err != nil {
-			logrus.WithError(err).Warn("buffer write failed, line dropped")
-			linesNotProcessed.Inc()
-			flushMu.Lock()
-			totals.dropped++
-			flushMu.Unlock()
-			continue
-		}
-		bufferSize.Set(float64(buf.Len()))
-		if buf.Len() >= cfg.Settings.MaxBufferSize {
-			flush(buf, parser, client, cb, filterChain)
+	// Read until the input ends or a signal arrives. In tail mode the input
+	// never ends. Reading must stop before the last flush, or lines that arrive
+	// during that flush would be lost.
+	for reading := true; reading; {
+		select {
+		case <-stop:
+			reading = false
+			if onceMode && !stdinMode {
+				// The rest of the file was not read. Stopping -stdin is normal:
+				// it can be an endless stream.
+				flushMu.Lock()
+				totals.readErrors++
+				flushMu.Unlock()
+			}
+		case line, ok := <-lines:
+			if !ok {
+				reading = false
+				break
+			}
+			linesRead.Inc()
+			line = strings.TrimSpace(line)
+			if err := buf.Write(line); err != nil {
+				logrus.WithError(err).Warn("buffer write failed, line dropped")
+				linesNotProcessed.Inc()
+				flushMu.Lock()
+				totals.dropped++
+				flushMu.Unlock()
+				continue
+			}
+			bufferSize.Set(float64(buf.Len()))
+			if buf.Len() >= cfg.Settings.MaxBufferSize {
+				flush(buf, parser, client, cb, filterChain)
+			}
 		}
 	}
 
-	// Line source closed (EOF in -once or -stdin mode).
-	// In tail mode this is unreachable since follower never closes.
-	doShutdown()
+	// Held until the process exits, so that the periodic flush can't take lines
+	// out of the buffer after this one.
+	flushMu.Lock()
+	flushLocked(buf, parser, client, cb, filterChain)
+	exitCode := 0
+	if onceMode || stdinMode {
+		buffered := buf.Len()
+		logrus.WithFields(logrus.Fields{
+			"saved":        totals.saved,
+			"rejected":     totals.rejected,
+			"parse_errors": totals.parseErrors,
+			"filtered":     totals.filtered,
+			"unsaved":      buffered + totals.dropped,
+		}).Info("import finished")
+		if !totals.importOK(buffered) {
+			exitCode = 1
+		}
+	}
+	client.Close()
+	if closer, ok := buf.(io.Closer); ok {
+		closer.Close()
+	}
+	logrus.Info("shutdown complete")
+	os.Exit(exitCode)
 }
 
 // openLineSource returns a channel of log lines based on the active input mode.

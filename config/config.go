@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"flag"
 	"os"
 	"strconv"
@@ -24,7 +25,7 @@ type Config struct {
 	ClickHouse ClickHouseConfig `yaml:"clickhouse"`
 	Nginx      NginxConfig      `yaml:"nginx"`
 
-	// Problems lists unknown or repeated keys found in the YAML file.
+	// Problems lists unknown keys found in the YAML file.
 	Problems []string `yaml:"-"`
 }
 
@@ -132,13 +133,15 @@ func Read() *Config {
 		logrus.Fatal("config unmarshal error: ", err)
 	}
 
-	// Only warn about unknown keys: existing configs must keep working.
+	// Only warn about unknown keys: existing configs must keep working. The
+	// strict parser also reports keys that override a YAML merge, which is fine.
 	var strict Config
-	if err := yaml.UnmarshalStrict(data, &strict); err != nil {
-		if typeErr, ok := err.(*yaml.TypeError); ok {
-			cfg.Problems = typeErr.Errors
-			for _, problem := range cfg.Problems {
-				logrus.WithField("problem", problem).Warn("config key problem")
+	var typeErr *yaml.TypeError
+	if errors.As(yaml.UnmarshalStrict(data, &strict), &typeErr) {
+		for _, problem := range typeErr.Errors {
+			if strings.Contains(problem, "not found in type") {
+				cfg.Problems = append(cfg.Problems, problem)
+				logrus.WithField("problem", problem).Warn("unknown config key")
 			}
 		}
 	}

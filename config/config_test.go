@@ -105,6 +105,23 @@ func TestReadReportsUnknownConfigKey(t *testing.T) {
 	}
 }
 
+func TestReadAllowsMergeOverride(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "config.yml")
+	yml := `clickhouse:
+  columns:
+    <<: &base {Status: status, Request: request}
+    Status: upstream_status
+`
+	if err := os.WriteFile(tmpFile, []byte(yml), 0644); err != nil {
+		t.Fatal(err)
+	}
+	configPath = tmpFile
+	cfg := Read()
+	if len(cfg.Problems) != 0 || cfg.ClickHouse.Columns["Status"] != "upstream_status" || cfg.ClickHouse.Columns["Request"] != "request" {
+		t.Errorf("Problems = %v, Columns = %v", cfg.Problems, cfg.ClickHouse.Columns)
+	}
+}
+
 func TestConfigSampleHasNoProblems(t *testing.T) {
 	configPath = filepath.Join("..", "config-sample.yml")
 	cfg := Read()

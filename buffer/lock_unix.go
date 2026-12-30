@@ -5,14 +5,15 @@ package buffer
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"syscall"
 )
 
-// lockDir makes sure that only one process uses the buffer in dir. The system
-// releases the lock when the process ends, also after a crash.
+// lockDir makes sure that only one process uses the buffer in dir. It locks the
+// directory itself, because a lock file created by another user could keep the
+// owner out. The system releases the lock when the process ends, also after a
+// crash.
 func lockDir(dir string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -44,20 +45,40 @@ func testConnOpts(database string) *clickhouse.Options {
 	}
 }
 
-// buildBinary compiles the binary and returns its path.
-func buildBinary(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "nginx-clickhouse")
+// binDir holds the binary, which is built once for all tests.
+var binDir string
+
+func TestMain(m *testing.M) {
+	var err error
+	if binDir, err = os.MkdirTemp("", "nginx-clickhouse-e2e"); err != nil {
+		panic(err)
+	}
+	code := m.Run()
+	os.RemoveAll(binDir)
+	os.Exit(code)
+}
+
+var buildOnce = sync.OnceValues(func() (string, error) {
+	bin := filepath.Join(binDir, "nginx-clickhouse")
 	args := []string{"build", "-o", bin}
 	// With E2E_COVER_DIR set, the binary records which code each test ran.
-	if dir := os.Getenv("E2E_COVER_DIR"); dir != "" {
+	if os.Getenv("E2E_COVER_DIR") != "" {
 		args = append(args, "-cover", "-coverpkg=./...")
-		t.Setenv("GOCOVERDIR", dir)
 	}
 	cmd := exec.Command("go", append(args, ".")...)
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	return bin, cmd.Run()
+})
+
+// buildBinary compiles the binary on first use and returns its path.
+func buildBinary(t *testing.T) string {
+	t.Helper()
+	bin, err := buildOnce()
+	if err != nil {
 		t.Fatalf("build binary: %v", err)
+	}
+	if dir := os.Getenv("E2E_COVER_DIR"); dir != "" {
+		t.Setenv("GOCOVERDIR", dir)
 	}
 	return bin
 }
@@ -396,6 +417,17 @@ func TestIntegrationDiskBufferRecovery(t *testing.T) {
 	if count := queryCount(t); count != 3 {
 		t.Errorf("got %d rows after recovery, want 3", count)
 	}
+
+	// Recovered lines must not hide that nothing in the new input was usable.
+	if err := run("19999", testLogLines); err == nil {
+		t.Error("exit status 0 although no line was saved")
+	}
+	if err := run(chPort(), "not a log line\n"); err == nil {
+		t.Error("exit status 0 although no line of the input was usable")
+	}
+	if count := queryCount(t); count != 6 {
+		t.Errorf("got %d rows after the second recovery, want 6", count)
+	}
 }
 
 // TestIntegrationOnceNextToService checks that an import works while the
@@ -546,6 +578,46 @@ func TestIntegrationImportRefused(t *testing.T) {
 	}
 	if lines, err := service.ReadAll(); err != nil || len(lines) != 1 {
 		t.Errorf("service buffer has %d lines, err=%v, want 1", len(lines), err)
+	}
+}
+
+// TestIntegrationStdinStopped stops a busy stream. That is a normal end, so no
+// line that was read may be lost or reported as unsaved.
+func TestIntegrationStdinStopped(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	cmd := exec.Command(buildBinary(t), "-stdin", "-config_path", writeTestConfig(t, "/dev/null"))
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	go func() {
+		for {
+			if _, err := io.WriteString(stdin, testLogLines); err != nil {
+				return
+			}
+		}
+	}()
+	for deadline := time.Now().Add(20 * time.Second); queryCount(t) < 100; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("rows were not saved in time")
+		}
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("exit after SIGTERM: %v", err)
+	}
+	if !strings.Contains(out.String(), `"unsaved":0`) {
+		t.Error("the summary doesn't report 0 unsaved lines")
 	}
 }
 
