@@ -137,6 +137,7 @@ func TestImportOK(t *testing.T) {
 		{"lines left in the buffer", lineTotals{saved: 1}, 1, false},
 		{"lines dropped", lineTotals{saved: 1, dropped: 1}, 0, false},
 		{"input ended early", lineTotals{saved: 1, readErrors: 1}, 0, false},
+		{"buffer unreadable", lineTotals{saved: 1, bufferFailed: true}, 0, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

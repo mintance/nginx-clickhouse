@@ -52,15 +52,16 @@ var (
 // back to the buffer, so they are not counted until a later flush settles them.
 type lineTotals struct {
 	saved, rejected, parseErrors, filtered int
-	dropped                                int // lost because the buffer was full or failing
-	readErrors                             int // the input ended early
+	dropped                                int  // lost because the buffer was full or failing
+	readErrors                             int  // the input ended early
+	bufferFailed                           bool // the last read of the buffer failed
 }
 
 // importOK reports whether an import worked, given the lines left in the
 // buffer. Some rejected or unparseable lines among good ones are fine: a retry
 // would import the good ones twice.
 func (t lineTotals) importOK(buffered int) bool {
-	if buffered+t.dropped+t.readErrors > 0 {
+	if t.bufferFailed || buffered+t.dropped+t.readErrors > 0 {
 		return false
 	}
 	return t.saved+t.filtered > 0 || t.rejected+t.parseErrors == 0
@@ -193,6 +194,11 @@ func main() {
 	if checkMode {
 		runCheck(cfg, parser, client)
 		return
+	}
+
+	// Without columns, nothing is inserted, but every line would count as saved.
+	if len(cfg.ClickHouse.Columns) == 0 {
+		logrus.Fatal("no columns configured: clickhouse.columns is empty")
 	}
 
 	// Create buffer based on config.
@@ -432,6 +438,7 @@ func flushLocked(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Cli
 	}
 
 	lines, err := buf.ReadAll()
+	totals.bufferFailed = err != nil
 	if err != nil {
 		logrus.WithError(err).Error("buffer read failed")
 		return
@@ -582,6 +589,11 @@ func runCheck(cfg *configParser.Config, parser *nginx.Parser, client *clickhouse
 		allOK = false
 	} else {
 		fmt.Printf("✓ Log file: %s\n", cfg.Settings.LogPath)
+	}
+
+	if len(cfg.ClickHouse.Columns) == 0 {
+		fmt.Println("✗ Columns: clickhouse.columns is empty")
+		allOK = false
 	}
 
 	// ClickHouse checks

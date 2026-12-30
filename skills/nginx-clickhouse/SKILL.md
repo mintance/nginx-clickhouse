@@ -43,6 +43,7 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 **Imports and restarts**
 - `-once` and `-stdin` end with an `import finished` message that counts saved, rejected, unparseable (`parse_errors`), filtered and unsaved lines. The exit code is 1 if lines are unsaved, the import stopped early, or no line was usable. A few rejected lines still give 0, so read the counts.
 - After a failed import, don't just run it again: if `saved` isn't 0, those rows are added twice. With a disk buffer, the next run saves the unsaved lines.
+- A disk buffer directory belongs to one process. To import while the service runs, set `BUFFER_TYPE=memory` or another `BUFFER_DISK_PATH`.
 - Before v1.0.23 the exit code was always 0, there was no summary, and an import stopped with `metrics server failed` if the service ran on the same host.
 - The service reads the file from the start each time it starts, which duplicates rows. `settings.seek_from_end: true` avoids that, but skips lines written while it was down.
 

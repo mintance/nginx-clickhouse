@@ -1,7 +1,7 @@
 package buffer
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,11 +15,16 @@ const maxSegmentBytes = 10 * 1024 * 1024 // 10 MB per segment
 const segmentPrefix = "segment-"
 const segmentSuffix = ".log"
 
+// ErrBufferInUse means that another process uses the buffer directory. Sharing
+// it would lose lines, because each process deletes the segments it has read.
+var ErrBufferInUse = errors.New("another process is using this directory")
+
 // DiskBuffer stores log lines as append-only segment files on disk,
 // providing crash recovery. Lines survive process restarts.
 type DiskBuffer struct {
 	mu             sync.Mutex
 	dir            string
+	lock           *os.File
 	maxBytes       int64
 	currentFile    *os.File
 	currentBytes   int64
@@ -36,13 +41,20 @@ func NewDiskBuffer(dir string, maxBytes int64) (*DiskBuffer, error) {
 		return nil, fmt.Errorf("creating buffer directory: %w", err)
 	}
 
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("locking buffer directory %s: %w", dir, err)
+	}
+
 	b := &DiskBuffer{
 		dir:      dir,
+		lock:     lock,
 		maxBytes: maxBytes,
 	}
 
 	segments, err := b.listSegments()
 	if err != nil {
+		b.Close()
 		return nil, fmt.Errorf("listing existing segments: %w", err)
 	}
 
@@ -55,15 +67,11 @@ func NewDiskBuffer(dir string, maxBytes int64) (*DiskBuffer, error) {
 		b.currentBytes += info.Size()
 
 		// Count lines for the line count estimate.
-		f, err := os.Open(seg)
+		lines, err := readSegment(seg)
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			b.lineCount++
-		}
-		f.Close()
+		b.lineCount += len(lines)
 	}
 
 	// Derive segment counter from the highest existing segment number to
@@ -133,19 +141,11 @@ func (b *DiskBuffer) ReadAll() ([]string, error) {
 
 	var lines []string
 	for _, seg := range segments {
-		f, err := os.Open(seg)
+		segLines, err := readSegment(seg)
 		if err != nil {
-			return nil, fmt.Errorf("opening segment %s: %w", seg, err)
+			return nil, fmt.Errorf("reading segment: %w", err)
 		}
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			lines = append(lines, sc.Text())
-		}
-		if err := sc.Err(); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("reading segment %s: %w", seg, err)
-		}
-		f.Close()
+		lines = append(lines, segLines...)
 	}
 
 	// Delete all segments after successful read.
@@ -173,16 +173,33 @@ func (b *DiskBuffer) Len() int {
 	return b.lineCount
 }
 
-// Close closes the current segment file, if any.
+// Close closes the current segment file, if any, and releases the directory.
 func (b *DiskBuffer) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.lock != nil {
+		defer func() {
+			b.lock.Close()
+			b.lock = nil
+		}()
+	}
 	if b.currentFile != nil {
 		err := b.currentFile.Close()
 		b.currentFile = nil
 		return err
 	}
 	return nil
+}
+
+// readSegment returns the lines of a segment file. It has no limit on the line
+// length: a line that can be written must also be readable, or it would block
+// all lines buffered with it.
+func readSegment(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n"), nil
 }
 
 // segmentName returns a zero-padded segment file name for the given counter.

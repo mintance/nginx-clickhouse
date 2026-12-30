@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+
+	"github.com/mintance/nginx-clickhouse/buffer"
 )
 
 func envOrDefault(key, fallback string) string {
@@ -506,6 +508,44 @@ func TestIntegrationImportLosesLines(t *testing.T) {
 				t.Errorf("got %d rows, want 1", count)
 			}
 		})
+	}
+}
+
+// TestIntegrationImportRefused covers setups where an import would lose lines
+// or report rows that were never written.
+func TestIntegrationImportRefused(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	service, err := buffer.NewDiskBuffer(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	if err := service.Write("a line of the service"); err != nil {
+		t.Fatal(err)
+	}
+	shared := writeTestConfigWith(t, "/dev/null", "  buffer:\n    type: disk\n    disk_path: "+dir)
+	noColumns := writeTestConfig(t, "/dev/null")
+	replaceInFile(t, noColumns, "  columns:", "  colums:")
+
+	for _, tt := range []struct{ name, cfg, want string }{
+		{"disk buffer in use", shared, "another process is using this directory"},
+		{"no columns", noColumns, "clickhouse.columns is empty"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(bin, "-stdin", "-config_path", tt.cfg)
+			cmd.Stdin = strings.NewReader(testLogLines)
+			out, _ := cmd.CombinedOutput()
+			if cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(out), tt.want) {
+				t.Errorf("exit status %d, want 1 and %q in:\n%s", cmd.ProcessState.ExitCode(), tt.want, out)
+			}
+		})
+	}
+	if lines, err := service.ReadAll(); err != nil || len(lines) != 1 {
+		t.Errorf("service buffer has %d lines, err=%v, want 1", len(lines), err)
 	}
 }
 
