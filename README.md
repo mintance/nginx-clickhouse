@@ -221,6 +221,8 @@ http {
 }
 ```
 
+If you add `$upstream_*` variables, put them in quotes, both here and in the config: `"$upstream_response_time"`. They can hold several values, such as `0.900, 0.400`. Without quotes, only the first is read, and no error is shown.
+
 ### 2. Enable Access Log
 
 In your site config (`/etc/nginx/sites-enabled/my-site.conf`):
@@ -649,6 +651,11 @@ Output (one line per log entry, formatted here for readability):
 `-parse` doesn't see your table, so it can't catch problems that depend on column types, such as an IPv6 client in an `IPv4` column. Rows rejected for those reasons are logged when the service inserts them. It also shows numeric fields as numbers, while a `String` column stores the text as logged.
 
 Exits with code 1 if any line failed to parse, had missing or invalid fields, or made a filter expression fail, so it can also gate config changes in CI. Pipe through `jq` to dig in, e.g. `... -parse | jq 'select(.filter.kept == false)'`.
+
+## Working with AI Agents
+
+- **[Agent skills](skills/README.md)** teach Claude Code, Codex, Cursor and other agents to configure and troubleshoot nginx-clickhouse, and to query the logs. Install them with `npx skills add mintance/nginx-clickhouse`.
+- **[Querying with an AI assistant](docs/querying-with-ai.md)** explains how to connect an assistant to ClickHouse through the official [ClickHouse MCP server](https://github.com/ClickHouse/mcp-clickhouse) with a read-only user.
 
 ## Contributing
 
