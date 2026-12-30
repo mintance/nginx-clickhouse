@@ -39,6 +39,8 @@ spec:
             - secretRef:
                 name: nginx-clickhouse-credentials
           env:
+            - name: CHECKPOINT_PATH
+              value: /var/lib/nginx-clickhouse/checkpoint.json
             # Kubernetes metadata via Downward API
             - name: ENRICHMENT_HOSTNAME
               valueFrom:
@@ -63,9 +65,12 @@ spec:
             - name: config
               mountPath: /etc/nginx-clickhouse
               readOnly: true
+            # Reuses the existing emptyDir volume; survives container restarts.
+            - name: nginx-logs
+              mountPath: /var/lib/nginx-clickhouse
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 2112
             initialDelaySeconds: 10
             periodSeconds: 30

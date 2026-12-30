@@ -23,13 +23,14 @@ Simple NGINX access log parser and transporter to ClickHouse database. Uses the 
 - **Retry with exponential backoff** and full jitter on ClickHouse failures
 - **Automatic connection recovery** — reconnects transparently after outages
 - **Optional disk buffer** with segment files for crash recovery (at-least-once delivery)
+- **Read position checkpoint** (`checkpoint_path`) — resumes where the service stopped and finishes rotated files
 - **Server-side batching** via ClickHouse [async inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts) (`async_insert=1, wait_for_async_insert=1`)
 - **Circuit breaker** to fast-fail when ClickHouse is persistently down
 - **Bulk loading** (`-once`) — read an entire log file and exit
 - **Stdin support** (`-stdin`) — pipe or stream logs from other tools
 - **Parse preview** (`-parse`) — see what each log line becomes, offline, before deploying a config
 - **Graceful shutdown** — flushes buffer on SIGTERM/SIGINT or EOF
-- `/healthz` endpoint for Kubernetes liveness/readiness probes
+- `/livez` and `/healthz` endpoints for Kubernetes liveness and readiness probes
 - Prometheus metrics: buffer size, flush latency, parse errors, circuit breaker state
 - **Expression-based filtering and sampling** — drop health checks, keep only 5xx, sample 10% of 2xx, etc. via [expr-lang](https://expr-lang.org/)
 - Structured JSON logging
@@ -70,11 +71,12 @@ make docker
 ## How It Works
 
 1. On startup, saves any lines left in the disk buffer by a previous run (if disk buffer enabled)
-2. Tails the NGINX access log file specified in configuration
-3. Buffers incoming log lines in memory or on disk (up to `max_buffer_size`)
+2. Tails the NGINX access log file specified in configuration. In tail mode it resumes from the saved read position (if set) and finishes a rotated file left by a previous run first
+3. Buffers incoming log lines in memory or on disk (up to `max_buffer_size`). In tail mode, reading pauses when the buffer is full
 4. On a configurable interval (or when the buffer is full), parses the buffered lines using the NGINX log format
-5. Batch-inserts parsed entries into ClickHouse via the native TCP protocol, with automatic retry on failure
-6. On shutdown (SIGTERM/SIGINT), flushes remaining buffer before exiting
+5. Batch-inserts parsed entries into ClickHouse via the native TCP protocol, with automatic retry on failure. A failed batch stays in the buffer and is retried unchanged
+6. Saves the read position and removes the batch from the buffer only after it is saved
+7. On shutdown (SIGTERM/SIGINT), flushes remaining buffer before exiting
 
 ## Input Modes
 
@@ -121,6 +123,7 @@ Configuration is loaded from a YAML file (default: `config/config.yml`). All val
 | Variable | Description |
 |---|---|
 | `LOG_PATH` | Path to NGINX access log file |
+| `CHECKPOINT_PATH` | JSON file for the saved read position (default with disk buffer: `<disk_path>/checkpoint.json`; tail mode only) |
 | `FLUSH_INTERVAL` | Batch flush interval in seconds |
 | `MAX_BUFFER_SIZE` | Max log lines to buffer before forcing a flush (default: `10000`) |
 | `RETRY_MAX` | Max retry attempts on ClickHouse failure (default: `3`) |
@@ -161,7 +164,8 @@ See [`config-sample.yml`](config-sample.yml) for a ready-to-use template.
 settings:
   interval: 5                    # flush interval in seconds
   log_path: /var/log/nginx/access.log
-  seek_from_end: false           # start reading from end of file
+  seek_from_end: false           # start reading from the end when there is no saved position
+  # checkpoint_path: /var/lib/nginx-clickhouse/checkpoint.json # defaults to <disk_path>/checkpoint.json with disk buffer
   max_buffer_size: 10000         # flush when buffer exceeds this (prevents memory issues)
   retry:
     max_retries: 3
@@ -302,8 +306,17 @@ CREATE TABLE metrics.nginx (
 PARTITION BY toYYYYMM(Date)
 ORDER BY (Status, TimeLocal)
 TTL TimeLocal + INTERVAL 180 DAY                          -- adjust retention as needed
-SETTINGS ttl_only_drop_parts = 1;                         -- drop whole parts, not row-by-row
+SETTINGS ttl_only_drop_parts = 1,                         -- drop whole parts, not row-by-row
+         non_replicated_deduplication_window = 100;       -- dedup window for plain MergeTree
 ```
+
+Plain `MergeTree` needs `non_replicated_deduplication_window` for deduplication. For an existing table, add it with:
+
+```sql
+ALTER TABLE metrics.nginx MODIFY SETTING non_replicated_deduplication_window = 100;
+```
+
+`ReplicatedMergeTree` has a deduplication window by default. See [At-Least-Once Delivery](#at-least-once-delivery).
 
 Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. `$time_local` and `$time_iso8601` keep their UTC offset, so times are right even if NGINX, nginx-clickhouse and ClickHouse use different time zones; ClickHouse shows them in the column's or the server's time zone. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
 
@@ -341,6 +354,16 @@ When a ClickHouse write fails, the client retries with exponential backoff and f
 
 The backoff doubles each attempt with random jitter to avoid thundering herd.
 
+A failed batch stays in the buffer and is retried unchanged on the next flush. Retries use the same `insert_deduplication_token`.
+
+### At-Least-Once Delivery
+
+Delivery is at-least-once. A crash between the insert and saving the read position (or removing the batch from the buffer) repeats that one batch.
+
+Each batch is sent with an `insert_deduplication_token`, the same for all retries. If a reply is lost and the insert is repeated, ClickHouse ignores the duplicate when the table has a deduplication window. `ReplicatedMergeTree` has one by default. Plain `MergeTree` needs `non_replicated_deduplication_window = 100` (see [ClickHouse Setup](#clickhouse-setup)).
+
+The token does not survive a restart, so a batch repeated after a restart is not recognized by the token.
+
 ### TLS / Secure Connections
 
 For ClickHouse Cloud or any TLS-secured cluster:
@@ -373,7 +396,7 @@ This ensures no data loss during deployments or container restarts.
 
 ### Buffer Limits
 
-The in-memory buffer is capped at `max_buffer_size` (default: 10,000 lines). When the buffer is full, it flushes immediately rather than waiting for the next interval.
+The in-memory buffer is capped at `max_buffer_size` (default: 10,000 lines). When the buffer is full, it flushes immediately rather than waiting for the next interval. In tail mode, if the buffer is still full, reading pauses until there is room instead of dropping lines. `-once` and `-stdin` still drop lines when the buffer is full and count them as not processed.
 
 ### Disk Buffer
 
@@ -389,9 +412,29 @@ settings:
 
 When enabled, log lines are written to append-only segment files on disk. If the process crashes, unprocessed segments are automatically replayed on restart. This provides at-least-once delivery.
 
-Segment files are rotated at 10MB and deleted after successful flush.
+Segment files are rotated at 10MB and deleted only after the batch is saved. A crash during a save no longer loses lines; the batch is replayed on restart. A failed batch stays in the buffer and is retried unchanged.
+
+With a disk buffer, the default checkpoint path is `<disk_path>/checkpoint.json`.
 
 Only one process can use a buffer directory at a time; a second one stops with an error. On Kubernetes, use the `Recreate` strategy, because a rolling update starts the new pod before the old one stops. For an import next to a running service, set `BUFFER_TYPE=memory` or another `BUFFER_DISK_PATH`.
+
+### Read Position (Checkpoint)
+
+In tail mode, nginx-clickhouse can save the read position in a JSON file (`settings.checkpoint_path` or `CHECKPOINT_PATH`). The position is saved after each batch is done. A restart continues there. If the position can't be saved, for example because the disk is full, an error is logged and logs are still sent, but a restart would then store the lines since the last saved position again.
+
+With `buffer.type: disk`, the default is `<disk_path>/checkpoint.json`. With a memory buffer, it is off unless `checkpoint_path` is set, and a warning is logged. Without a checkpoint, a restart re-reads the log file from the start (duplicates), or with `seek_from_end` skips lines logged while the service was down.
+
+`seek_from_end` only matters when there is no saved position. Only tail mode uses the checkpoint, not `-once` or `-stdin`.
+
+The directory must be writable and persistent (use a volume in Docker or Kubernetes). To start over, stop the service and delete the file. The first start after upgrading has no saved position, so it follows `seek_from_end` as before.
+
+### Log Rotation
+
+While running, nginx-clickhouse follows the log file through rotation and truncation. If the log was rotated while the service was down, it looks next to the log for the old file by content (names such as `access.log.1` or `access-20261230.log`), finishes it, then reads the current file.
+
+If the log was rotated several times while the service was down or reading was paused, the files in between are read too, oldest first. They need names like `access.log.1` or `access-20261230.log`. Compressed files are skipped with a warning; use logrotate `delaycompress`, and import what was skipped with `-stdin`. If the file read before is gone, reading continues with the oldest file written after it.
+
+If reading fails, for example on a network drive, it is retried with growing pauses of up to 30 seconds, and the log file is opened again at the same position.
 
 ### Circuit Breaker
 
@@ -407,21 +450,21 @@ settings:
 
 States:
 - **Closed** (normal): all flushes proceed
-- **Open**: flushes are skipped, lines counted as not processed
+- **Open**: flushes are skipped and lines stay in the buffer
 - **Half-open**: after cooldown, one probe flush is attempted. Success closes the circuit; failure re-opens it.
 
 Monitor via `nginx_clickhouse_circuit_breaker_state` (0=closed, 1=open, 2=half-open) and `nginx_clickhouse_circuit_breaker_rejections_total`.
 
 ### Server-Side Batching
 
-By default, nginx-clickhouse batches log lines client-side using its internal buffer. You can optionally delegate batching to ClickHouse's [async inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts):
+By default, nginx-clickhouse batches log lines client-side using its internal buffer. Inserts are sent with `async_insert=0` explicitly, because ClickHouse 26.2+ enables async inserts by default. You can optionally delegate batching to ClickHouse's [async inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts):
 
 ```yaml
 clickhouse:
   use_server_side_batching: true
 ```
 
-When enabled, each batch insert is sent with `async_insert=1` and `wait_for_async_insert=1`. ClickHouse buffers the data server-side and flushes based on its own thresholds (`async_insert_max_data_size`, `async_insert_busy_timeout_ms`). The `wait_for_async_insert=1` setting ensures the insert only returns after the server flush completes, preserving at-least-once delivery guarantees.
+When enabled, each batch insert is sent with `async_insert=1`, `wait_for_async_insert=1` and `async_insert_busy_timeout_ms=200`. ClickHouse buffers the data server-side and flushes based on its own thresholds (`async_insert_max_data_size`, `async_insert_busy_timeout_ms`). The `wait_for_async_insert=1` setting ensures the insert only returns after the server flush completes, preserving at-least-once delivery guarantees.
 
 Client-side buffering (interval-based flush, `max_buffer_size`) still applies — ClickHouse recommends batching even with async inserts for best throughput. The disk buffer is redundant when server-side batching is enabled (a warning is logged if both are active).
 
@@ -542,18 +585,22 @@ Filter expressions are compiled and validated at startup. Invalid expressions ca
 
 Monitor `nginx_clickhouse_lines_filtered_total` to track how many entries are being dropped.
 
-### Health Check
+### Health Checks
+
+`GET /livez` on port 2112 returns `200 OK` while the process runs.
 
 `GET /healthz` on port 2112 returns:
-- `200 OK` — ClickHouse connection is alive
+- `200 OK` — ClickHouse is reachable
 - `503 Service Unavailable` — ClickHouse is unreachable
 
-Use for Kubernetes liveness/readiness probes:
+`/healthz` connects to ClickHouse if there is no connection yet, so it does not return 503 before the first insert. While an insert is running, it returns the last known result.
+
+Use `/livez` for the liveness probe and `/healthz` for the readiness probe:
 
 ```yaml
 livenessProbe:
   httpGet:
-    path: /healthz
+    path: /livez
     port: 2112
   initialDelaySeconds: 10
   periodSeconds: 30
@@ -571,6 +618,8 @@ Example manifests are provided in [`examples/kubernetes/`](examples/kubernetes/)
 
 - **Sidecar**: runs alongside NGINX in the same pod, reads logs from a shared `emptyDir` volume
 - **DaemonSet**: one instance per node, reads from a `hostPath` log directory
+
+Both manifests set `CHECKPOINT_PATH` to a writable volume and use `/livez` for liveness and `/healthz` for readiness.
 
 The manifests include Downward API integration for automatic pod metadata enrichment (pod name, namespace, node name, pod IP) via `ENRICHMENT_*` env vars.
 

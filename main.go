@@ -4,7 +4,9 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,23 +14,26 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/papertrail/go-tail/follower"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sirupsen/logrus"
 
 	"github.com/mintance/nginx-clickhouse/buffer"
+	"github.com/mintance/nginx-clickhouse/checkpoint"
 	"github.com/mintance/nginx-clickhouse/circuitbreaker"
 	"github.com/mintance/nginx-clickhouse/clickhouse"
 	configParser "github.com/mintance/nginx-clickhouse/config"
 	"github.com/mintance/nginx-clickhouse/filter"
 	"github.com/mintance/nginx-clickhouse/nginx"
+	"github.com/mintance/nginx-clickhouse/tail"
 )
 
 const defaultMaxBufferSize = 10000
@@ -48,8 +53,23 @@ var (
 	totals  lineTotals
 )
 
-// lineTotals counts what happened to the lines read. Lines of a failed save go
-// back to the buffer, so they are not counted until a later flush settles them.
+// saveFailed is set while the oldest batch in the buffer could not be saved.
+var saveFailed atomic.Bool
+
+// prepared is the batch that is being saved. The caller must hold flushMu.
+var prepared preparedBatch
+
+// preparedBatch holds the rows of a batch, so that all attempts to save it send
+// the same ones. Sampling again could select others, which ClickHouse would
+// ignore because of the token, or none at all.
+type preparedBatch struct {
+	token     string
+	entries   []nginx.LogEntry
+	parseErrs int
+}
+
+// lineTotals counts what happened to the lines read. Lines of a failed save stay
+// in the buffer, so they are not counted until a later flush settles them.
 type lineTotals struct {
 	saved, rejected, parseErrors, filtered int
 	dropped                                int  // lost because the buffer was full or failing
@@ -204,17 +224,47 @@ func main() {
 
 	// Create buffer based on config.
 	var buf buffer.Buffer
+	var closer io.Closer
+	var buffered checkpoint.Position // of the last line left by a previous run
 	switch cfg.Settings.Buffer.Type {
 	case "disk":
 		diskBuf, err := buffer.NewDiskBuffer(cfg.Settings.Buffer.DiskPath, cfg.Settings.Buffer.MaxDiskBytes)
 		if err != nil {
 			logrus.WithError(err).Fatal("can't create disk buffer")
 		}
-		buf = diskBuf
+		buf, closer, buffered = diskBuf, diskBuf, diskBuf.LastPosition()
 		logrus.WithField("path", cfg.Settings.Buffer.DiskPath).Info("using disk buffer")
 	default:
 		buf = buffer.NewMemoryBuffer(cfg.Settings.MaxBufferSize)
 		logrus.Info("using memory buffer")
+	}
+
+	// Continue where the previous run stopped. An import reads everything, but if
+	// it saves lines that the service left in the buffer, it must also move the
+	// position of the service.
+	tailMode := !onceMode && !stdinMode
+	logPath := cfg.Settings.LogPath
+	if !tailMode && !buffered.IsZero() && !tail.Owns(logPath, buffered) {
+		// Here log_path can be the file to import instead of the service's log.
+		var err error
+		if logPath, err = checkpoint.LogPath(checkpointPath(cfg)); err != nil {
+			logrus.WithError(err).Fatal("can't import: the buffer has lines of the service, but its read position is unknown")
+		}
+	}
+	if !tail.Owns(logPath, buffered) {
+		buffered = checkpoint.Position{} // log_path has changed
+	}
+	var store *checkpoint.Store
+	var resume checkpoint.Position
+	if tailMode || !buffered.IsZero() {
+		store, resume = openCheckpoint(cfg, logPath)
+		if store != nil {
+			buf = checkpointBuffer{Buffer: buf, store: store, logPath: logPath}
+		}
+		// The buffer can also have old lines, if it was not used for some time.
+		if !buffered.IsZero() && (resume.IsZero() || buffered.Seq > resume.Seq) {
+			resume = buffered
+		}
 	}
 
 	// Create circuit breaker if enabled.
@@ -246,6 +296,11 @@ func main() {
 	} else {
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", promhttp.Handler())
+		// Says only that the process runs. Restarting it does not help when
+		// ClickHouse is down, and would lose the lines in a memory buffer.
+		mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte("ok"))
+		})
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 			if client.Healthy() {
 				w.WriteHeader(http.StatusOK)
@@ -264,7 +319,9 @@ func main() {
 
 	// Determine the line source based on flags.
 	// Priority: -stdin > -once > tail (continuous).
-	lines := openLineSource(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lines := openLineSource(ctx, cfg, store, resume)
 
 	stop := make(chan struct{})
 	sigCh := make(chan os.Signal, 1)
@@ -310,8 +367,16 @@ func main() {
 				break
 			}
 			linesRead.Inc()
-			line = strings.TrimSpace(line)
-			if err := buf.Write(line); err != nil {
+			line.Text = strings.TrimSpace(line.Text)
+			err := buf.Write(line.Text, line.Position)
+			if err != nil && tailMode {
+				err = waitWrite(buf, line, err, stop)
+				if errors.Is(err, errStopped) {
+					reading = false
+					break
+				}
+			}
+			if err != nil {
 				logrus.WithError(err).Warn("buffer write failed, line dropped")
 				linesNotProcessed.Inc()
 				flushMu.Lock()
@@ -320,7 +385,9 @@ func main() {
 				continue
 			}
 			bufferSize.Set(float64(buf.Len()))
-			if buf.Len() >= cfg.Settings.MaxBufferSize {
+			// After a failure, leave the retries to flushLoop: they would block
+			// reading for each line, although a disk buffer has room.
+			if buf.Len() >= cfg.Settings.MaxBufferSize && !(tailMode && saveFailed.Load()) {
 				flush(buf, parser, client, cb, filterChain)
 			}
 		}
@@ -349,21 +416,116 @@ func main() {
 		}
 	}
 	client.Close()
-	if closer, ok := buf.(io.Closer); ok {
+	if closer != nil {
 		closer.Close()
 	}
 	logrus.Info("shutdown complete")
 	os.Exit(exitCode)
 }
 
+// errStopped means that a shutdown was requested while waiting.
+var errStopped = errors.New("stopped")
+
+// waitWrite writes a line that the buffer refused with err once there is room
+// again. The log file keeps the lines that follow, so waiting loses nothing,
+// unlike dropping the line. After errStopped, the next run reads the line again
+// if it has a checkpoint.
+func waitWrite(buf buffer.Buffer, line tail.Line, err error, stop <-chan struct{}) error {
+	logrus.WithError(err).Warn("buffer write failed, reading paused until it works again")
+	for {
+		// Only this goroutine adds lines, so an empty buffer stays empty.
+		empty := buf.Len() == 0
+		err := buf.Write(line.Text, line.Position)
+		if err == nil {
+			logrus.Info("reading resumed")
+			return nil
+		}
+		if empty && errors.Is(err, buffer.ErrBufferFull) {
+			return err // the line alone is larger than the buffer
+		}
+		select {
+		case <-stop:
+			return errStopped
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// checkpointBuffer saves the read position of each batch that is done.
+type checkpointBuffer struct {
+	buffer.Buffer
+	store   *checkpoint.Store
+	logPath string
+}
+
+// Commit saves the position before it removes the lines. A crash in between
+// repeats the batch instead of losing it.
+func (b checkpointBuffer) Commit() error {
+	batch, err := b.Buffer.Take()
+	if err != nil {
+		return err
+	}
+	if batch != nil && tail.Owns(b.logPath, batch.Position) {
+		if err := b.store.Save(batch.Position); err != nil {
+			logrus.WithError(err).Error("can't save the read position, a restart would read lines again")
+		}
+	}
+	return b.Buffer.Commit()
+}
+
+// checkpointPath returns the file for the read position, or "" if there is none.
+func checkpointPath(cfg *configParser.Config) string {
+	if cfg.Settings.CheckpointPath == "" && cfg.Settings.Buffer.Type == "disk" {
+		return filepath.Join(cfg.Settings.Buffer.DiskPath, "checkpoint.json")
+	}
+	return cfg.Settings.CheckpointPath
+}
+
+// openCheckpoint returns the store for the read position in the log at logPath
+// and the position saved by the previous run. The store is nil if no path is
+// configured.
+func openCheckpoint(cfg *configParser.Config, logPath string) (*checkpoint.Store, checkpoint.Position) {
+	path := checkpointPath(cfg)
+	if path == "" {
+		if cfg.Settings.SeekFromEnd {
+			logrus.Warn("checkpoint_path is not set: lines logged while this service is down will be skipped")
+		} else {
+			logrus.Warn("checkpoint_path is not set: every restart reads the log file from its start and stores its lines again")
+		}
+		return nil, checkpoint.Position{}
+	}
+	store, err := checkpoint.NewStore(path, logPath)
+	if err != nil {
+		logrus.WithError(err).Fatal("can't use checkpoint_path")
+	}
+	pos, err := store.Load()
+	if err != nil {
+		logrus.WithError(err).Fatal("can't load the read position; delete the file to start over")
+	}
+	return store, pos
+}
+
+// withoutPosition turns plain lines into lines without a position.
+func withoutPosition(in <-chan string) <-chan tail.Line {
+	out := make(chan tail.Line)
+	go func() {
+		defer close(out)
+		for text := range in {
+			out <- tail.Line{Text: text}
+		}
+	}()
+	return out
+}
+
 // openLineSource returns a channel of log lines based on the active input mode.
-func openLineSource(cfg *configParser.Config) <-chan string {
+// Tailing continues at resume unless it is zero.
+func openLineSource(ctx context.Context, cfg *configParser.Config, store *checkpoint.Store, resume checkpoint.Position) <-chan tail.Line {
 	if stdinMode {
 		if onceMode {
 			logrus.Warn("-stdin and -once both set; using -stdin")
 		}
 		logrus.Info("reading from stdin")
-		return scanLines(os.Stdin)
+		return withoutPosition(scanLines(os.Stdin))
 	}
 
 	if onceMode {
@@ -372,34 +534,27 @@ func openLineSource(cfg *configParser.Config) <-chan string {
 		if err != nil {
 			logrus.Fatal("can't open log file: ", err)
 		}
-		return scanLines(f)
+		return withoutPosition(scanLines(f))
 	}
 
 	// Default: tail mode (continuous).
 	logrus.WithField("path", cfg.Settings.LogPath).Info("tailing log file")
 
-	whence := io.SeekStart
-	if cfg.Settings.SeekFromEnd {
-		whence = io.SeekEnd
-	}
-
-	t, err := follower.New(cfg.Settings.LogPath, follower.Config{
-		Whence: whence,
-		Offset: 0,
-		Reopen: true,
+	lines, start, err := tail.Start(ctx, tail.Config{
+		Path:    cfg.Settings.LogPath,
+		Resume:  resume,
+		FromEnd: cfg.Settings.SeekFromEnd,
 	})
 	if err != nil {
 		logrus.Fatal("can't tail log file: ", err)
 	}
-
-	ch := make(chan string)
-	go func() {
-		defer close(ch)
-		for line := range t.Lines() {
-			ch <- line.String()
+	// Without this, a restart before the first save would skip to the end again.
+	if store != nil && resume.IsZero() {
+		if err := store.Save(start); err != nil {
+			logrus.WithError(err).Error("can't save the read position")
 		}
-	}()
-	return ch
+	}
+	return lines
 }
 
 // scanLines reads lines from r and sends them on the returned channel.
@@ -444,62 +599,57 @@ func flush(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, c
 
 // flushLocked is flush for callers that hold flushMu.
 func flushLocked(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, cb *circuitbreaker.CircuitBreaker, fc *filter.Chain) {
-	// Circuit breaker check BEFORE draining the buffer to avoid data loss.
+	// Lines that arrive meanwhile are left for the next flush.
+	for left := buf.Len(); ; {
+		n, ok := flushBatch(buf, parser, client, cb, fc)
+		if left -= n; !ok || n == 0 || left <= 0 {
+			return
+		}
+	}
+}
+
+// flushBatch saves one batch and returns its number of lines. If that fails, the
+// batch stays in the buffer.
+func flushBatch(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Client, cb *circuitbreaker.CircuitBreaker, fc *filter.Chain) (n int, ok bool) {
+	// Circuit breaker check before parsing, so that an outage costs little.
 	if cb != nil && !cb.Allow() {
 		logrus.Warn("circuit breaker open, skipping flush")
 		cbRejections.Inc()
-		return
+		return 0, false
 	}
 
-	lines, err := buf.ReadAll()
+	batch, err := buf.Take()
 	totals.bufferFailed = err != nil
 	if err != nil {
 		logrus.WithError(err).Error("buffer read failed")
-		return
+		return 0, false
 	}
-	if len(lines) == 0 {
-		return
+	if batch == nil {
+		return 0, true
 	}
-	bufferSize.Set(0)
+	lines := batch.Lines
+	defer func() { bufferSize.Set(float64(buf.Len())) }()
 
 	start := time.Now()
 
 	logrus.WithField("entries", len(lines)).Info("preparing to save log entries")
 
-	var entries []nginx.LogEntry
-	if parser != nil {
-		entries = nginx.ParseLogs(parser, lines)
-	} else {
-		entries = nginx.ParseJSONLogs(lines)
+	if prepared.token == "" || prepared.token != batch.Token {
+		prepared = prepareBatch(batch, parser, fc)
 	}
-
-	parseErrs := float64(len(lines) - len(entries))
-	if parseErrs > 0 {
-		parseErrors.Add(parseErrs)
-	}
-
-	if fc != nil {
-		before := len(entries)
-		entries = fc.Apply(entries)
-		if dropped := before - len(entries); dropped > 0 {
-			linesFiltered.Add(float64(dropped))
-			logrus.WithFields(logrus.Fields{
-				"before": before,
-				"after":  len(entries),
-			}).Debug("filter applied")
-		}
-	}
-
-	batchSize.Observe(float64(len(entries)))
+	entries, parseErrs := prepared.entries, prepared.parseErrs
 
 	if len(entries) == 0 {
-		totals.parseErrors += int(parseErrs)
-		totals.filtered += len(lines) - int(parseErrs)
+		totals.parseErrors += parseErrs
+		totals.filtered += len(lines) - parseErrs
 		logrus.Debug("all entries filtered, skipping save")
-		return
+		commit(buf)
+		saveFailed.Store(false)
+		return len(lines), true
 	}
 
-	rejected, err := client.Save(entries)
+	rejected, err := client.SaveBatch(entries, batch.Token)
+	saveFailed.Store(err != nil)
 	if rejected > 0 {
 		linesNotProcessed.Add(float64(rejected))
 	}
@@ -511,21 +661,13 @@ func flushLocked(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Cli
 			cb.RecordFailure()
 			updateCBState(cb)
 		}
-
-		// Write lines back into the buffer so they can be retried next flush.
-		for _, line := range lines {
-			if writeErr := buf.Write(line); writeErr != nil {
-				logrus.WithError(writeErr).Warn("failed to re-buffer line after save failure")
-				totals.dropped++
-			}
-		}
-		bufferSize.Set(float64(buf.Len()))
 	} else {
+		commit(buf)
 		saved := len(entries) - rejected
 		totals.saved += saved
 		totals.rejected += rejected
-		totals.parseErrors += int(parseErrs)
-		totals.filtered += len(lines) - int(parseErrs) - len(entries)
+		totals.parseErrors += parseErrs
+		totals.filtered += len(lines) - parseErrs - len(entries)
 		fields := logrus.Fields{"entries": saved}
 		if rejected > 0 {
 			fields["rejected"] = rejected
@@ -540,6 +682,43 @@ func flushLocked(buf buffer.Buffer, parser *nginx.Parser, client *clickhouse.Cli
 	}
 
 	flushDuration.Observe(time.Since(start).Seconds())
+	return len(lines), err == nil
+}
+
+// prepareBatch parses and filters the lines of a batch.
+func prepareBatch(batch *buffer.Batch, parser *nginx.Parser, fc *filter.Chain) preparedBatch {
+	var entries []nginx.LogEntry
+	if parser != nil {
+		entries = nginx.ParseLogs(parser, batch.Lines)
+	} else {
+		entries = nginx.ParseJSONLogs(batch.Lines)
+	}
+
+	parseErrs := len(batch.Lines) - len(entries)
+	parseErrors.Add(float64(parseErrs))
+
+	if fc != nil {
+		before := len(entries)
+		entries = fc.Apply(entries)
+		if dropped := before - len(entries); dropped > 0 {
+			linesFiltered.Add(float64(dropped))
+			logrus.WithFields(logrus.Fields{
+				"before": before,
+				"after":  len(entries),
+			}).Debug("filter applied")
+		}
+	}
+
+	batchSize.Observe(float64(len(entries)))
+	return preparedBatch{token: batch.Token, entries: entries, parseErrs: parseErrs}
+}
+
+// commit removes a finished batch from the buffer.
+func commit(buf buffer.Buffer) {
+	prepared = preparedBatch{}
+	if err := buf.Commit(); err != nil {
+		logrus.WithError(err).Error("can't remove saved lines from the buffer, they may be saved again")
+	}
 }
 
 // updateCBState sets the circuit breaker Prometheus gauge based on the

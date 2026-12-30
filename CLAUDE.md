@@ -7,7 +7,7 @@ nginx-clickhouse is a Go microservice that tails NGINX access logs and batch-ins
 ## Architecture
 
 ```
-main.go                    → Entry point: tail, buffer, flush loop, graceful shutdown, /healthz, -check, -parse (offline line preview)
+main.go                    → Entry point: tail, buffer, flush loop, graceful shutdown, /healthz, /livez, -check, -parse (offline line preview)
 config/config.go           → YAML config + env var overrides (structured types)
 nginx/nginx.go             → Parses NGINX log lines using gonx (configurable log format)
 nginx/json.go              → Parses NGINX JSON access logs (log_format escape=json) and applies enrichments
@@ -18,11 +18,13 @@ retry/retry.go             → Exponential backoff with full jitter
 buffer/buffer.go           → Buffer interface + MemoryBuffer
 buffer/disk.go             → DiskBuffer: segment-file append, rotation, crash recovery replay
 buffer/lock_unix.go        → Lock that keeps a buffer directory to one process (no-op in lock_other.go)
+tail/tail.go               → Tails the log file through rotation, finds rotated files on startup, reports line positions
+checkpoint/checkpoint.go   → JSON store for the log read position (resume after restart)
 circuitbreaker/circuitbreaker.go → Circuit breaker (closed/open/half-open states)
 skills/                    → Agent skills for users of the tool; update them when flags, config keys or behavior change
 ```
 
-Flow: startup replay (disk buffer) → tail log → buffer lines (memory or disk) → periodic flush (or buffer-full trigger) → parse → filter/sample → retry-wrapped batch insert → graceful shutdown on SIGTERM.
+Flow: open disk buffer and checkpoint → replay recovered lines → tail log (resume from saved position, find rotated file if needed) → buffer lines (memory or disk; pause reading in tail mode when full) → periodic flush (or buffer-full trigger) → parse → filter/sample → retry-wrapped batch insert with dedup token → commit batch (save position, then remove from buffer) → graceful shutdown on SIGTERM.
 
 ## Build & Run
 
@@ -42,13 +44,12 @@ go run main.go            # Run locally (reads config/config.yml by default)
 - YAML config: see `config-sample.yml` for full reference
 - Default ClickHouse port: 9000 (native TCP protocol)
 - All settings overridable via env vars (see README for full table)
-- Key config sections: settings (interval, buffer, retry, circuit_breaker), clickhouse (connection, columns mapping, server-side batching), nginx (log format)
+- Key config sections: settings (interval, buffer, checkpoint_path, retry, circuit_breaker), clickhouse (connection, columns mapping, server-side batching), nginx (log format)
 
 ## Dependencies
 
 - Go 1.26 (as declared in go.mod)
 - `ClickHouse/clickhouse-go/v2` — ClickHouse native TCP client
-- `papertrail/go-tail` — log file tailing
 - `satyrius/gonx` — NGINX log format parsing
 - `sirupsen/logrus` — structured JSON logging
 - `prometheus/client_golang` — Prometheus metrics
@@ -89,11 +90,11 @@ CI will reject PRs that fail any of these checks.
 ## Testing
 
 ```bash
-go test ./... -v -race              # 148 unit tests across 8 packages
+go test ./... -v -race              # 217 unit tests across 10 packages
 go test ./clickhouse/ -v -tags integration  # Integration tests (requires ClickHouse)
 ```
 
-Packages with tests: main (11 unit + 14 e2e), retry (7), buffer (12), circuitbreaker (5), clickhouse (26 unit + 17 integration), config (34), filter (26), nginx (27).
+Packages with tests: main (17 unit + 18 e2e), tail (26), checkpoint (11), retry (7), buffer (35), circuitbreaker (5), clickhouse (29 unit + 18 integration), config (34), filter (26), nginx (27).
 
 ## CI/CD
 

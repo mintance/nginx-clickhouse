@@ -946,3 +946,37 @@ func TestIntegrationJSONLogsWithEnrichments(t *testing.T) {
 		t.Errorf("expected StatusClass=5xx, got %s", statusClass)
 	}
 }
+
+// A repeated insert, as after a lost reply, must not store the rows again.
+func TestIntegrationSaveBatchDeduplicates(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%v", async), func(t *testing.T) {
+			setupTestDB(t)
+			defer teardownTestDB(t)
+			createIntegrationTable(t, "dedup", "Status UInt16")
+			client := customClient("dedup", map[string]string{"Status": "status"})
+			client.cfg.ClickHouse.UseServerSideBatching = async
+			defer client.Close()
+
+			if !client.Healthy() { // also connects
+				t.Fatal("not healthy")
+			}
+			if err := client.conn.Exec(context.Background(), "ALTER TABLE test_nginx.dedup MODIFY SETTING non_replicated_deduplication_window = 100"); err != nil {
+				t.Fatal(err)
+			}
+			entries := logEntries(t, map[string]string{"status": "200"}, map[string]string{"status": "404"})
+			for _, token := range []string{"a", "a", "b"} { // b has the same rows, but is another batch
+				if _, err := client.SaveBatch(entries, token); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var count uint64
+			if err := client.conn.QueryRow(context.Background(), "SELECT count() FROM test_nginx.dedup").Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 4 {
+				t.Errorf("got %d rows, want 4", count)
+			}
+		})
+	}
+}

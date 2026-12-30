@@ -22,6 +22,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2"
 
 	"github.com/mintance/nginx-clickhouse/buffer"
+	"github.com/mintance/nginx-clickhouse/checkpoint"
 )
 
 func envOrDefault(key, fallback string) string {
@@ -430,6 +431,212 @@ func TestIntegrationDiskBufferRecovery(t *testing.T) {
 	}
 }
 
+// startService runs the binary in tail mode. CLICKHOUSE_PORT overrides the config
+// file, because CI sets it.
+func startService(t *testing.T, cfgPath, port string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(buildBinary(t), "-config_path", cfgPath)
+	cmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+port)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	return cmd
+}
+
+func stopService(t *testing.T, cmd *exec.Cmd, sig syscall.Signal) {
+	t.Helper()
+	if err := cmd.Process.Signal(sig); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil && sig != syscall.SIGKILL {
+		t.Errorf("exit after %v: %v", sig, err)
+	}
+}
+
+func appendLines(t *testing.T, path, lines string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(lines); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// linesOfMinute returns testLogLines with another time. Files are told apart by
+// their content, and in real logs the time differs.
+func linesOfMinute(minute int) string {
+	return strings.ReplaceAll(testLogLines, ":13:55:", fmt.Sprintf(":13:%02d:", minute))
+}
+
+// TestIntegrationRestart checks that each line is stored once although the
+// service stops, is killed while ClickHouse is down, and misses a log rotation.
+func TestIntegrationRestart(t *testing.T) {
+	for _, bufferType := range []string{"memory", "disk"} {
+		t.Run(bufferType, func(t *testing.T) {
+			setupTestDB(t)
+			defer teardownTestDB(t)
+
+			logFile := filepath.Join(t.TempDir(), "access.log")
+			appendLines(t, logFile, linesOfMinute(1))
+			state := t.TempDir()
+			settings := "  checkpoint_path: " + filepath.Join(state, "checkpoint.json")
+			if bufferType == "disk" { // has a checkpoint by default
+				settings = "  buffer:\n    type: disk\n    disk_path: " + state
+			}
+			cfgPath := writeTestConfigWith(t, logFile, settings)
+
+			cmd := startService(t, cfgPath, chPort())
+			waitForCount(t, 3)
+			stopService(t, cmd, syscall.SIGTERM)
+
+			// Killed while it retries to save these lines.
+			appendLines(t, logFile, linesOfMinute(2))
+			cmd = startService(t, cfgPath, "19999")
+			time.Sleep(1500 * time.Millisecond)
+			stopService(t, cmd, syscall.SIGKILL)
+
+			appendLines(t, logFile, linesOfMinute(3))
+			if err := os.Rename(logFile, logFile+".1"); err != nil {
+				t.Fatal(err)
+			}
+			appendLines(t, logFile, linesOfMinute(4))
+
+			cmd = startService(t, cfgPath, chPort())
+			waitForCount(t, 12)
+			stopService(t, cmd, syscall.SIGTERM)
+
+			// Nothing new: nothing may be stored.
+			cmd = startService(t, cfgPath, chPort())
+			time.Sleep(1500 * time.Millisecond)
+			stopService(t, cmd, syscall.SIGTERM)
+			if count := queryCount(t); count != 12 {
+				t.Errorf("got %d rows after another restart, want 12", count)
+			}
+		})
+	}
+}
+
+// TestIntegrationStopWhilePaused checks that lines are not lost if the service
+// stops while its buffer is full and ClickHouse is down.
+func TestIntegrationStopWhilePaused(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	logFile := filepath.Join(t.TempDir(), "access.log")
+	appendLines(t, logFile, linesOfMinute(1)+linesOfMinute(2))
+	cfgPath := writeTestConfigWith(t, logFile, "  checkpoint_path: "+filepath.Join(t.TempDir(), "checkpoint.json")+
+		"\n  retry:\n    max_retries: 1")
+	replaceInFile(t, cfgPath, "max_buffer_size: 100", "max_buffer_size: 2")
+
+	cmd := startService(t, cfgPath, "19999")
+	time.Sleep(1500 * time.Millisecond)
+	stopService(t, cmd, syscall.SIGTERM)
+
+	cmd = startService(t, cfgPath, chPort())
+	waitForCount(t, 6)
+	stopService(t, cmd, syscall.SIGTERM)
+	if count := queryCount(t); count != 6 {
+		t.Errorf("got %d rows, want 6", count)
+	}
+}
+
+// TestIntegrationImportFromServiceBuffer checks that an import that saves the
+// lines a service left in its buffer also moves the position of the service, and
+// that the start position with seek_from_end survives a restart before any save.
+func TestIntegrationImportFromServiceBuffer(t *testing.T) {
+	for _, mode := range []string{"-stdin", "-once"} {
+		t.Run(mode, func(t *testing.T) { testImportFromServiceBuffer(t, mode) })
+	}
+}
+
+func testImportFromServiceBuffer(t *testing.T, mode string) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "access.log")
+	appendLines(t, logFile, linesOfMinute(1))
+	cfgPath := writeTestConfigWith(t, logFile, "  seek_from_end: true\n  buffer:\n    type: disk\n    disk_path: "+t.TempDir())
+
+	// Nothing to read yet. The lines logged before the next start must be read.
+	cmd := startService(t, cfgPath, "19999")
+	time.Sleep(time.Second)
+	stopService(t, cmd, syscall.SIGKILL)
+	appendLines(t, logFile, linesOfMinute(2))
+
+	cmd = startService(t, cfgPath, "19999")
+	time.Sleep(1500 * time.Millisecond)
+	stopService(t, cmd, syscall.SIGKILL)
+
+	other := filepath.Join(dir, "other")
+	appendLines(t, other, linesOfMinute(3))
+	importCmd := exec.Command(buildBinary(t), mode, "-config_path", cfgPath)
+	input, err := os.Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	importCmd.Stdin = input
+	importCmd.Env = append(os.Environ(), "CLICKHOUSE_PORT="+chPort())
+	if mode == "-once" { // imports a file other than the service's log
+		importCmd.Env = append(importCmd.Env, "LOG_PATH="+other)
+	}
+	if out, err := importCmd.CombinedOutput(); err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if count := queryCount(t); count != 6 {
+		t.Fatalf("got %d rows after the import, want 6", count)
+	}
+
+	appendLines(t, logFile, linesOfMinute(4))
+	cmd = startService(t, cfgPath, chPort())
+	waitForCount(t, 9)
+	time.Sleep(1200 * time.Millisecond)
+	stopService(t, cmd, syscall.SIGTERM)
+	if count := queryCount(t); count != 9 {
+		t.Errorf("got %d rows, want 9", count)
+	}
+}
+
+// TestIntegrationHealthWithoutTraffic checks that the service is ready before
+// the first line arrives, and alive while ClickHouse is down.
+func TestIntegrationHealthWithoutTraffic(t *testing.T) {
+	setupTestDB(t)
+	defer teardownTestDB(t)
+
+	for _, tt := range []struct {
+		port string
+		want int
+	}{{chPort(), http.StatusOK}, {"19999", http.StatusServiceUnavailable}} {
+		cmd := startService(t, writeTestConfig(t, "/dev/null"), tt.port)
+		var err error
+		for range 50 {
+			var resp *http.Response
+			if resp, err = http.Get("http://localhost:2112/livez"); err == nil {
+				resp.Body.Close()
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := httpGet(t, "http://localhost:2112/livez"); status != http.StatusOK {
+			t.Errorf("port %s: livez: got %d, want 200", tt.port, status)
+		}
+		if status, body := httpGet(t, "http://localhost:2112/healthz"); status != tt.want {
+			t.Errorf("port %s: healthz: got %d %s, want %d", tt.port, status, body, tt.want)
+		}
+		stopService(t, cmd, syscall.SIGTERM)
+	}
+}
+
 // TestIntegrationOnceNextToService checks that an import works while the
 // service uses the metrics port, and that stored times don't depend on the time
 // zone the import runs in.
@@ -556,7 +763,7 @@ func TestIntegrationImportRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer service.Close()
-	if err := service.Write("a line of the service"); err != nil {
+	if err := service.Write("a line of the service", checkpoint.Position{}); err != nil {
 		t.Fatal(err)
 	}
 	shared := writeTestConfigWith(t, "/dev/null", "  buffer:\n    type: disk\n    disk_path: "+dir)
@@ -576,8 +783,8 @@ func TestIntegrationImportRefused(t *testing.T) {
 			}
 		})
 	}
-	if lines, err := service.ReadAll(); err != nil || len(lines) != 1 {
-		t.Errorf("service buffer has %d lines, err=%v, want 1", len(lines), err)
+	if batch, err := service.Take(); err != nil || batch == nil || len(batch.Lines) != 1 {
+		t.Errorf("service buffer: got %+v, err=%v, want 1 line", batch, err)
 	}
 }
 

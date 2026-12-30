@@ -3,31 +3,53 @@
 package buffer
 
 import (
+	"crypto/rand"
 	"errors"
 	"sync"
+
+	"github.com/mintance/nginx-clickhouse/checkpoint"
 )
 
 // ErrBufferFull is returned when the buffer has reached its maximum capacity.
 var ErrBufferFull = errors.New("buffer full")
 
+// Batch is a group of lines taken from a buffer to be saved together.
+type Batch struct {
+	Lines []string
+	// Position is the end of the last line that has a known position.
+	Position checkpoint.Position
+	// Token identifies the batch. It stays the same when the batch is taken
+	// again, so that ClickHouse can recognize a repeated insert.
+	Token string
+}
+
 // Buffer stores log lines between flushes. Implementations must be safe
 // for concurrent use.
 type Buffer interface {
-	// Write appends a single log line to the buffer.
-	Write(line string) error
-	// ReadAll drains the buffer and returns all stored lines.
-	ReadAll() ([]string, error)
-	// Replay returns lines from a previous session (crash recovery).
-	// For memory buffers this returns nil.
-	Replay() ([]string, error)
-	// Len returns the current number of buffered lines.
+	// Write appends a single log line to the buffer. pos is zero if the line has
+	// no position in a log file.
+	Write(line string, pos checkpoint.Position) error
+	// Take returns the oldest buffered lines, or nil if there are none. A large
+	// buffer takes several batches. Lines stay in the buffer until Commit. Without
+	// a Commit, the next Take returns the same batch, without newer lines.
+	Take() (*Batch, error)
+	// Commit removes the batch returned by the last Take.
+	Commit() error
+	// Len returns the current number of buffered lines, including a batch that
+	// was taken but not committed.
 	Len() int
+}
+
+func newBatch(lines []string, pos checkpoint.Position) *Batch {
+	return &Batch{Lines: lines, Position: pos, Token: rand.Text()}
 }
 
 // MemoryBuffer holds log lines in memory. Lines are lost on crash.
 type MemoryBuffer struct {
 	mu      sync.Mutex
 	lines   []string
+	last    checkpoint.Position // of lines
+	pending *Batch
 	maxSize int
 }
 
@@ -41,34 +63,54 @@ func NewMemoryBuffer(maxSize int) *MemoryBuffer {
 
 // Write appends a single log line to the buffer. It returns ErrBufferFull
 // if the buffer has reached its maximum capacity.
-func (b *MemoryBuffer) Write(line string) error {
+func (b *MemoryBuffer) Write(line string, pos checkpoint.Position) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.lines) >= b.maxSize {
+	if b.len() >= b.maxSize {
 		return ErrBufferFull
 	}
 	b.lines = append(b.lines, line)
+	if !pos.IsZero() {
+		b.last = pos
+	}
 	return nil
 }
 
-// ReadAll drains the buffer and returns all stored lines.
-func (b *MemoryBuffer) ReadAll() ([]string, error) {
+// Take implements Buffer.
+func (b *MemoryBuffer) Take() (*Batch, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := b.lines
-	b.lines = nil
-	return out, nil
+	if b.pending != nil {
+		return b.pending, nil
+	}
+	if len(b.lines) == 0 {
+		return nil, nil
+	}
+	b.pending = newBatch(b.lines, b.last)
+	b.lines, b.last = nil, checkpoint.Position{}
+	return b.pending, nil
 }
 
-// Replay returns lines from a previous session (crash recovery).
-// For MemoryBuffer this always returns nil since nothing survives a crash.
-func (b *MemoryBuffer) Replay() ([]string, error) {
-	return nil, nil
+// Commit implements Buffer.
+func (b *MemoryBuffer) Commit() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pending = nil
+	return nil
 }
 
 // Len returns the current number of buffered lines.
 func (b *MemoryBuffer) Len() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.lines)
+	return b.len()
+}
+
+// len is Len for callers that hold b.mu.
+func (b *MemoryBuffer) len() int {
+	n := len(b.lines)
+	if b.pending != nil {
+		n += len(b.pending.Lines)
+	}
+	return n
 }

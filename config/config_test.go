@@ -146,6 +146,7 @@ func TestSetEnvVariables(t *testing.T) {
 
 	envVars := map[string]string{
 		"LOG_PATH":            "/tmp/test.log",
+		"CHECKPOINT_PATH":     "/state/checkpoint.json",
 		"FLUSH_INTERVAL":      "30",
 		"CLICKHOUSE_HOST":     "ch-server",
 		"CLICKHOUSE_PORT":     "9000",
@@ -165,6 +166,9 @@ func TestSetEnvVariables(t *testing.T) {
 
 	if cfg.Settings.LogPath != "/tmp/test.log" {
 		t.Errorf("expected LogPath=/tmp/test.log, got %s", cfg.Settings.LogPath)
+	}
+	if cfg.Settings.CheckpointPath != "/state/checkpoint.json" {
+		t.Errorf("expected CheckpointPath=/state/checkpoint.json, got %s", cfg.Settings.CheckpointPath)
 	}
 	if cfg.Settings.Interval != 30 {
 		t.Errorf("expected Interval=30, got %d", cfg.Settings.Interval)
