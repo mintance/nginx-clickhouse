@@ -49,6 +49,29 @@ func TestConvertValue(t *testing.T) {
 		{"min int8", "x", "Int8", int64(-128), int8(-128), false},
 		{"is_bot uint8", "_is_bot", "UInt8", "1", uint8(1), false},
 		{"last upstream status", "upstream_status", "UInt16", "502, 200", uint16(200), false},
+		{"decimal float", "request_time", "Decimal(10, 3)", 0.123, "0.123", false},
+		{"decimal integer", "bytes_sent", "Nullable(Decimal(10, 3))", int64(5), "5", false},
+		{"decimal upstream sum", "upstream_response_time", "Decimal(10, 3)", "0.25, 0.5", "0.75", false},
+		{"decimal dash", "x", "Decimal(10, 3)", "-", nil, false},
+		{"decimal text", "x", "Decimal(10, 3)", "abc", nil, true},
+		{"msec to datetime64", "msec", "DateTime64(3)", 1798594000.123, time.UnixMilli(1798594000123), false},
+		{"msec text to datetime", "msec", "DateTime", "1798594000.123", time.UnixMilli(1798594000123), false},
+		{"seconds to datetime", "x", "DateTime", int64(1798594000), time.Unix(1798594000, 0), false},
+		{"date text", "x", "Date", "2026-12-30", "2026-12-30", false},
+		{"date dash", "x", "Date", "-", nil, true},
+		{"enum value", "status", "Enum16('ok' = 200)", int64(200), 200, false},
+		{"enum name", "status", "Enum8('200' = 1)", int64(200), "200", false},
+		{"enum dash", "x", "Nullable(Enum8('a' = 1))", "-", nil, false},
+		{"enum has dash", "x", "Nullable(Enum8('-' = 1))", "-", "-", false},
+		{"ip dash", "http_x_forwarded_for", "Nullable(IPv6)", "-", nil, false},
+		{"ip empty", "http_x_forwarded_for", "IPv4", "", nil, false},
+		{"uuid dash", "x", "LowCardinality(Nullable(UUID))", "-", nil, false},
+		{"string dash", "x", "Nullable(String)", "-", "-", false},
+		{"https on", "https", "Bool", "on", true, false},
+		{"bool off", "x", "Bool", "off", false, false},
+		{"https empty", "https", "Bool", "", nil, false},
+		{"https dash", "https", "Nullable(Bool)", "-", nil, false},
+		{"bool text", "x", "Bool", "maybe", nil, true},
 		{"raw upstream status", "upstream_status", "String", "502, 200", "502, 200", false},
 	}
 	for _, tt := range tests {
@@ -69,6 +92,42 @@ func TestConvertValue(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The driver must accept what convertValue returns.
+func TestConvertedValuesFitColumns(t *testing.T) {
+	for _, tt := range []struct {
+		typ    string
+		values []any
+	}{
+		{"Decimal(10, 3)", []any{0.123, int64(5), "0.5", "-"}},
+		{"Nullable(Decimal(10, 3))", []any{""}},
+		{"DateTime", []any{1798594000.123, int64(1798594000)}},
+		{"DateTime64(3)", []any{1798594000.123, "1798594000.123"}},
+		{"Nullable(DateTime64(3))", []any{"-"}},
+		{"Date", []any{1798594000.123, "2026-12-30"}},
+		{"Enum8('a' = 1, '200' = 2)", []any{"a", int64(1), int64(200)}},
+		{"Enum16('ok' = 200)", []any{int64(200)}},
+		{"Nullable(Enum8('a' = 1))", []any{"-"}},
+		{"IPv4", []any{"1.2.3.4", "-"}},
+		{"Nullable(IPv6)", []any{"::1", "-", ""}},
+		{"UUID", []any{"-"}},
+		{"Bool", []any{"on", "off", "-", ""}},
+	} {
+		col, err := column.Type(tt.typ).Column("c", &column.ServerContext{Timezone: time.UTC})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range tt.values {
+			got, err := convertValue("x", value, tt.typ)
+			if err == nil {
+				err = col.AppendRow(got)
+			}
+			if err != nil {
+				t.Errorf("%v (%T) in %s: %v", value, value, tt.typ, err)
+			}
+		}
 	}
 }
 

@@ -24,6 +24,9 @@ const validatorResetRows = 1024
 // error there unless the column is nullable.
 func convertValue(field string, value any, chType string) (any, error) {
 	base, nullable := baseColumnType(chType)
+	if s, ok := value.(string); ok && isNoValue(s, base, nullable) {
+		value = nil
+	}
 	if value == nil {
 		if !nullable && strings.HasPrefix(base, "Date") {
 			return nil, fmt.Errorf("missing value for %s", base)
@@ -45,12 +48,84 @@ func convertValue(field string, value any, chType string) (any, error) {
 	case base == "Bool":
 		switch v := value.(type) {
 		case string:
+			switch strings.ToLower(v) {
+			case "on", "yes": // as in $https
+				return true, nil
+			case "off", "no":
+				return false, nil
+			}
 			return strconv.ParseBool(v)
 		case int64:
 			return v != 0, nil
 		}
+	case strings.HasPrefix(base, "Decimal"):
+		return convertDecimal(field, value)
+	case strings.HasPrefix(base, "Date"):
+		return convertUnixTime(value), nil
+	case strings.HasPrefix(base, "Enum"):
+		if n, ok := value.(int64); ok {
+			if name := strconv.FormatInt(n, 10); enumHas(base, name) {
+				return name, nil
+			}
+			return int(n), nil
+		}
 	}
 	return value, nil
+}
+
+// isNoValue reports whether s, as logged by NGINX, means that a column of type
+// base gets no value.
+func isNoValue(s, base string, nullable bool) bool {
+	if s != "" && s != "-" {
+		return false
+	}
+	if strings.HasPrefix(base, "Enum") {
+		return nullable && !enumHas(base, s)
+	}
+	for _, prefix := range []string{"Bool", "Date", "Decimal", "IPv4", "IPv6", "UUID"} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	return false // text, or a number, which has its own check
+}
+
+// enumHas reports whether the enum type base has an element called name.
+func enumHas(base, name string) bool {
+	return strings.Contains(base, "'"+name+"'")
+}
+
+// convertDecimal returns value as text, because the driver takes no numbers for
+// decimal columns.
+func convertDecimal(field string, value any) (any, error) {
+	number, err := toNumber(field, value)
+	if err != nil || number == nil {
+		return nil, err
+	}
+	if f, ok := number.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64), nil
+	}
+	return strconv.FormatInt(number.(int64), 10), nil
+}
+
+// convertUnixTime converts seconds since 1970, as in $msec, to a time. Other
+// values are left to the driver, which reads dates written as text.
+func convertUnixTime(value any) any {
+	if s, ok := value.(string); ok {
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return value
+		}
+		value = f
+	}
+	switch v := value.(type) {
+	case int64:
+		return time.Unix(v, 0).UTC()
+	case float64:
+		// A float64 can't hold nanoseconds of the current time.
+		return time.UnixMicro(int64(math.Round(v * 1e6))).UTC()
+	}
+	return value
 }
 
 // baseColumnType strips Nullable and LowCardinality wrappers from chType and

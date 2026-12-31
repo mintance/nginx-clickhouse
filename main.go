@@ -197,7 +197,16 @@ func main() {
 	}
 
 	if parseMode {
-		if !runParse(cfg, parser, filterChain, os.Stdin, os.Stdout) {
+		ok := runParse(cfg, parser, filterChain, os.Stdin, os.Stdout)
+		if len(cfg.ClickHouse.Columns) == 0 {
+			logrus.Error("no columns configured: clickhouse.columns is empty")
+			ok = false
+		}
+		if len(cfg.Problems) > 0 {
+			logrus.Error("the config has unknown or repeated keys")
+			ok = false
+		}
+		if !ok {
 			os.Exit(1)
 		}
 		return

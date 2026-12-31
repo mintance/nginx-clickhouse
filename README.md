@@ -47,7 +47,7 @@ docker pull mintance/nginx-clickhouse
 docker run --rm --net=host --name nginx-clickhouse \
   -v /var/log/nginx:/logs \
   -v /path/to/config:/config \
-  -v /var/lib/nginx-clickhouse:/data \
+  -v /var/lib/nginx-clickhouse:/var/lib/nginx-clickhouse \
   -d mintance/nginx-clickhouse
 ```
 
@@ -318,7 +318,7 @@ ALTER TABLE metrics.nginx MODIFY SETTING non_replicated_deduplication_window = 1
 
 `ReplicatedMergeTree` has a deduplication window by default. See [At-Least-Once Delivery](#at-least-once-delivery).
 
-Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. `$time_local` and `$time_iso8601` keep their UTC offset, so times are right even if NGINX, nginx-clickhouse and ClickHouse use different time zones; ClickHouse shows them in the column's or the server's time zone. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
+Values are converted to the column type. `-` and missing numbers are stored as 0, or as `NULL` in nullable columns. `$msec` can also go to `DateTime64(3)`, and `$https` to `Bool`. When NGINX tries several upstreams, numeric `upstream_*` fields are summed and `upstream_status` keeps the last status; use a `String` column to keep the text as logged. `$time_local` and `$time_iso8601` keep their UTC offset, so times are right even if NGINX, nginx-clickhouse and ClickHouse use different time zones; ClickHouse shows them in the column's or the server's time zone. Rows that can't be stored are skipped, logged, and counted in `nginx_clickhouse_lines_not_processed_total`.
 
 ## Prometheus Metrics
 
@@ -705,7 +705,7 @@ Output (one line per log entry, formatted here for readability):
 
 `-parse` doesn't see your table, so it can't catch problems that depend on column types, such as an IPv6 client in an `IPv4` column. Rows rejected for those reasons are logged when the service inserts them. It also shows numeric fields as numbers, while a `String` column stores the text as logged.
 
-Exits with code 1 if any line failed to parse, had missing or invalid fields, or made a filter expression fail, so it can also gate config changes in CI. Pipe through `jq` to dig in, e.g. `... -parse | jq 'select(.filter.kept == false)'`.
+Exits with code 1 if any line failed to parse, had missing or invalid fields, or made a filter expression fail, or if the config has no columns or has unknown or repeated keys, so it can also gate config changes in CI. Pipe through `jq` to dig in, e.g. `... -parse | jq 'select(.filter.kept == false)'`.
 
 ## Working with AI Agents
 
