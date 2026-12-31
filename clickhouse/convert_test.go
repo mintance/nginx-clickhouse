@@ -54,23 +54,26 @@ func TestConvertValue(t *testing.T) {
 		{"decimal upstream sum", "upstream_response_time", "Decimal(10, 3)", "0.25, 0.5", "0.750", false},
 		{"decimal dash", "x", "Decimal(10, 3)", "-", nil, false},
 		{"decimal sum is rounded", "upstream_response_time", "Decimal(10, 3)", "0.1, 0.7", "0.800", false},
+		{"decimal text is rounded", "request_time", "Decimal(10, 2)", "0.129", "0.13", false},
+		{"decimal text with many digits", "x", "Decimal(10, 7)", "0.12345678", "0.1234568", false},
+		{"decimal bad text", "x", "Decimal(10, 2)", "a.bcd", nil, true},
 		{"decimal without scale", "x", "Decimal(10, 0)", 1.6, "2", false},
 		{"decimal text stays exact", "x", "Decimal(38, 2)", "12345678901234567.89", "12345678901234567.89", false},
 		{"decimal bad list", "upstream_response_time", "Decimal(10, 3)", "a, b", nil, true},
 		{"msec to datetime64", "msec", "DateTime64(3)", 1798594000.123, time.UnixMilli(1798594000123), false},
-		{"milliseconds", "x", "DateTime64(3)", int64(1798594000123), nil, true},
-		{"not a time", "x", "DateTime", math.NaN(), nil, true},
-		{"negative time", "x", "DateTime", int64(-1), nil, true},
+		{"milliseconds", "msec", "DateTime64(3)", int64(1798594000123), nil, true},
+		{"not a time", "msec", "DateTime", math.NaN(), nil, true},
+		{"negative time", "msec", "DateTime", int64(-1), nil, true},
 		{"decimal with large scale", "msec", "Decimal(20, 9)", 1798594000.123, "1798594000.123000", false},
-		{"seconds to datetime", "x", "DateTime", int64(1798594000), time.Unix(1798594000, 0), false},
+		{"duration is no time", "request_time", "DateTime", 0.5, 0.5, false}, // the driver rejects it
+		{"seconds to datetime", "msec", "DateTime", int64(1798594000), time.Unix(1798594000, 0), false},
 		{"date text", "x", "Date", "2026-12-30", "2026-12-30", false},
 		{"date dash", "x", "Date", "-", nil, true},
-		{"enum name", "status", "Enum8('200' = 1)", int64(200), "200", false},
+		{"enum name", "status", "Enum8('009' = 1)", "009", "009", false},
 		{"enum text", "x", `Enum8('it\'s' = 1)`, "it's", "it's", false},
 		{"enum last status", "upstream_status", "Enum8('200' = 1, '502' = 2)", "502, 200", "200", false},
-		{"enum bad status list", "upstream_status", "Enum8('200' = 1)", "a, b", nil, true},
 		{"enum no status", "upstream_status", "Nullable(Enum8('200' = 1))", "-, -", nil, false},
-		{"enum no status not nullable", "upstream_status", "Enum8('200' = 0)", "-, -", nil, true},
+		{"enum no status not nullable", "upstream_status", "Enum8('200' = 0)", "-, -", "-", false}, // the driver rejects it
 		{"enum dash", "x", "Nullable(Enum8('a' = 1))", "-", nil, false},
 		{"enum has dash", "x", "Nullable(Enum8('a' = 1, '-' = 2))", "-", "-", false},
 		{"enum has empty", "x", "Nullable(Enum8('' = 1))", "", "", false},
@@ -121,7 +124,7 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 		{"DateTime64(3)", []any{1798594000.123, "2026-12-30 10:00:00"}},
 		{"Nullable(DateTime64(3))", []any{"-"}},
 		{"Date", []any{"2026-12-30"}},
-		{"Enum8('a' = 1, '200' = 2)", []any{"a", int64(200), "200"}},
+		{"Enum8('a' = 1, '200' = 2)", []any{"a", "200"}},
 		{"Nullable(Enum8('a' = 1))", []any{"-"}},
 		{"IPv4", []any{"1.2.3.4", "-"}},
 		{"Nullable(IPv6)", []any{"::1", "-", ""}},
@@ -133,7 +136,7 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, value := range tt.values {
-			got, err := convertValue("x", value, tt.typ)
+			got, err := convertValue("msec", value, tt.typ)
 			if err == nil {
 				err = col.AppendRow(got)
 			}
@@ -147,7 +150,7 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 // What is no value of the column's type must not be stored as something else.
 func TestBadValuesAreRejected(t *testing.T) {
 	for typ, value := range map[string]any{
-		"Decimal(10, 3)": "abc", "DateTime64(3)": "1798594000123", "DateTime": "1798594000123", "Date": "20261230", "Date32": 1798594000.123,
+		"Decimal(10, 3)": "abc", "DateTime64(3)": "1798594000123", "DateTime": "1798594000123", "Date": "20261230", "Date32": 1798594000.123, "DateTime64(6)": 0.5,
 		"IPv6": "unknown", "UUID": "x", "Enum8('HIT' = 0, 'MISS' = 1)": "-", "Enum8('0' = 1, '1' = 2)": int64(2), "Enum8('empty' = 0)": int64(256),
 	} {
 		v := newRowValidator(nil)
@@ -168,19 +171,22 @@ func TestBadValuesAreRejected(t *testing.T) {
 
 func TestConvertRowKeepsRawText(t *testing.T) {
 	entry := nginx.ParseJSONLogs([]string{
-		`{"upstream_response_time":"0.001, 0.002","upstream_connect_time":"-","status":"200","time_local":"03/Nov/2026:10:00:00 +0000"}`,
+		`{"upstream_response_time":"0.001, 0.002","upstream_connect_time":"-","status":"009","msec":"1798594000.123","time_local":"03/Nov/2026:10:00:00 +0000"}`,
 	})[0]
 	columns := map[string]string{
 		"Text": "upstream_response_time", "Sum": "upstream_response_time", "Dash": "upstream_connect_time",
 		"Status": "status", "Time": "time_local", "Class": "_status_class", "Gone": "request_time",
+		"Enum": "status", "Exact": "msec",
 	}
 	types := map[string]string{
 		"Text": "String", "Sum": "Float64", "Dash": "LowCardinality(String)",
 		"Status": "FixedString(3)", "Time": "String", "Class": "String", "Gone": "String",
+		"Enum": "Enum8('009' = 1)", "Exact": "Decimal(20, 9)",
 	}
 	want := map[string]any{
 		"Text": "0.001, 0.002", "Sum": 0.003, "Dash": "-",
-		"Status": "200", "Time": "2026-11-03 10:00:00", "Class": "2xx", "Gone": nil,
+		"Status": "009", "Time": "2026-11-03 10:00:00", "Class": "", "Gone": nil,
+		"Enum": "009", "Exact": "1798594000.123",
 	}
 	keys := slices.Sorted(maps.Keys(columns))
 	row := buildRow(keys, columns, entry, &config.EnrichmentConfig{})

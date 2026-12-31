@@ -360,15 +360,15 @@ func (c *Client) resetConn() {
 	}
 }
 
-// convertRow returns a copy of row adapted to the destination column types. String
-// columns get the text as logged, so numeric fields keep details such as the
-// individual times of a multi-valued upstream field. On failure it returns the
-// name of the offending column.
+// convertRow returns a copy of row adapted to the destination column types. Some
+// types get the text as logged, see keepsText. In String columns, this keeps
+// details such as the individual times of a multi-valued upstream field. On
+// failure it returns the name of the offending column.
 func convertRow(keys []string, columns, columnTypes map[string]string, entry nginx.LogEntry, row []any) (converted []any, badColumn string, err error) {
 	converted = make([]any, len(row))
 	for i, col := range keys {
 		field, value := columns[col], row[i]
-		if isStringType(columnTypes[col]) && !strings.HasPrefix(field, "_") && field != "time_local" {
+		if keepsText(columnTypes[col]) && !strings.HasPrefix(field, "_") && field != "time_local" {
 			if raw, err := entry.Field(field); err == nil {
 				value = raw
 			}
