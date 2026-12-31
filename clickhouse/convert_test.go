@@ -51,18 +51,33 @@ func TestConvertValue(t *testing.T) {
 		{"last upstream status", "upstream_status", "UInt16", "502, 200", uint16(200), false},
 		{"decimal float", "request_time", "Decimal(10, 3)", 0.123, "0.123", false},
 		{"decimal integer", "bytes_sent", "Nullable(Decimal(10, 3))", int64(5), "5", false},
-		{"decimal upstream sum", "upstream_response_time", "Decimal(10, 3)", "0.25, 0.5", "0.75", false},
+		{"decimal upstream sum", "upstream_response_time", "Decimal(10, 3)", "0.25, 0.5", "0.750", false},
 		{"decimal dash", "x", "Decimal(10, 3)", "-", nil, false},
-		{"decimal text", "x", "Decimal(10, 3)", "abc", nil, true},
+		{"decimal sum is rounded", "upstream_response_time", "Decimal(10, 3)", "0.1, 0.7", "0.800", false},
+		{"decimal without scale", "x", "Decimal(10, 0)", 1.6, "2", false},
+		{"decimal text stays exact", "x", "Decimal(38, 2)", "12345678901234567.89", "12345678901234567.89", false},
+		{"decimal bad list", "upstream_response_time", "Decimal(10, 3)", "a, b", nil, true},
 		{"msec to datetime64", "msec", "DateTime64(3)", 1798594000.123, time.UnixMilli(1798594000123), false},
-		{"msec text to datetime", "msec", "DateTime", "1798594000.123", time.UnixMilli(1798594000123), false},
+		{"milliseconds", "x", "DateTime64(3)", int64(1798594000123), nil, true},
+		{"not a time", "x", "DateTime", math.NaN(), nil, true},
+		{"negative time", "x", "Date", int64(-1), nil, true},
 		{"seconds to datetime", "x", "DateTime", int64(1798594000), time.Unix(1798594000, 0), false},
 		{"date text", "x", "Date", "2026-12-30", "2026-12-30", false},
 		{"date dash", "x", "Date", "-", nil, true},
 		{"enum value", "status", "Enum16('ok' = 200)", int64(200), 200, false},
 		{"enum name", "status", "Enum8('200' = 1)", int64(200), "200", false},
 		{"enum dash", "x", "Nullable(Enum8('a' = 1))", "-", nil, false},
+		{"enum missing", "status", "Enum16('ok' = 200)", nil, nil, true},
+		{"enum missing dash", "x", "Enum16('ok' = 200)", "-", nil, true},
+		{"enum missing with zero", "x", "Enum8('none' = 0, 'a' = 1)", nil, nil, false},
+		{"enum missing without zero", "x", "Enum8('a' = 10)", nil, nil, true},
+		{"enum text number", "upstream_status", "Enum16('ok' = 200)", "502, 200", 200, false},
+		{"enum unknown text", "x", "Enum8('a' = 1)", "b", nil, true},
+		{"enum fraction", "x", "Enum8('a' = 1)", 1.5, nil, true},
+		{"enum8 overflow", "bytes_sent", "Enum8('empty' = 0)", int64(256), nil, true},
+		{"enum16 overflow", "bytes_sent", "Enum16('empty' = 0)", int64(65536), nil, true},
 		{"enum has dash", "x", "Nullable(Enum8('-' = 1))", "-", "-", false},
+		{"enum8 negative", "x", "Enum8('a' = -1)", int64(-1), -1, false},
 		{"ip dash", "http_x_forwarded_for", "Nullable(IPv6)", "-", nil, false},
 		{"ip empty", "http_x_forwarded_for", "IPv4", "", nil, false},
 		{"uuid dash", "x", "LowCardinality(Nullable(UUID))", "-", nil, false},
@@ -104,7 +119,7 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 		{"Decimal(10, 3)", []any{0.123, int64(5), "0.5", "-"}},
 		{"Nullable(Decimal(10, 3))", []any{""}},
 		{"DateTime", []any{1798594000.123, int64(1798594000)}},
-		{"DateTime64(3)", []any{1798594000.123, "1798594000.123"}},
+		{"DateTime64(3)", []any{1798594000.123, "2026-12-30 10:00:00"}},
 		{"Nullable(DateTime64(3))", []any{"-"}},
 		{"Date", []any{1798594000.123, "2026-12-30"}},
 		{"Enum8('a' = 1, '200' = 2)", []any{"a", int64(1), int64(200)}},
@@ -114,6 +129,7 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 		{"Nullable(IPv6)", []any{"::1", "-", ""}},
 		{"UUID", []any{"-"}},
 		{"Bool", []any{"on", "off", "-", ""}},
+		{"Enum8('no' = 0, 'yes' = 1)", []any{"1", "0", "-", nil}},
 	} {
 		col, err := column.Type(tt.typ).Column("c", &column.ServerContext{Timezone: time.UTC})
 		if err != nil {
@@ -127,6 +143,27 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 			if err != nil {
 				t.Errorf("%v (%T) in %s: %v", value, value, tt.typ, err)
 			}
+		}
+	}
+}
+
+// Text that is no value of the column's type must not be stored as something else.
+func TestBadTextIsRejected(t *testing.T) {
+	for typ, value := range map[string]string{
+		"Decimal(10, 3)": "abc", "DateTime64(3)": "1798594000123", "DateTime": "1798594000123", "Date": "20261230", "IPv6": "unknown", "UUID": "x",
+	} {
+		v := newRowValidator(nil)
+		col, err := column.Type(typ).Column("c", &column.ServerContext{Timezone: time.UTC})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.columns["c"] = col
+		got, err := convertValue("x", value, typ)
+		if err == nil {
+			_, err = v.validate([]string{"c"}, []any{got})
+		}
+		if err == nil {
+			t.Errorf("%q in %s: stored as %v, want an error", value, typ, got)
 		}
 	}
 }

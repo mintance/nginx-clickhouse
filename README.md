@@ -700,7 +700,7 @@ Output (one line per log entry, formatted here for readability):
 - `error` (with `raw`) appears instead when a line doesn't match `log_format` or isn't valid JSON.
 - `missing` lists mapped source fields the line doesn't contain. This usually means `log_format` and `columns` disagree.
 - `invalid` lists mapped source fields whose value can't be converted, such as text in a numeric field.
-- A `null` column value is stored as `NULL` in nullable columns and as `0` or `""` in others. Non-nullable date columns reject the row instead.
+- A `null` column value is stored as `NULL` in nullable columns and as `0` or `""` in others. Non-nullable date columns, and `Enum` columns without an element for 0, reject the row instead.
 - `filter` appears when filters are configured. `rule` is the index of the dropping rule (`-1` = kept). Sampled rules are assumed to apply their action, and their indices are listed in `sampled`, since the real outcome is random. A rule whose expression fails on the line is listed in `errors` and keeps the line.
 
 `-parse` doesn't see your table, so it can't catch problems that depend on column types, such as an IPv6 client in an `IPv4` column. Rows rejected for those reasons are logged when the service inserts them. It also shows numeric fields as numbers, while a `String` column stores the text as logged.

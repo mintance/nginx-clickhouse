@@ -3,6 +3,7 @@ package clickhouse
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,15 +21,15 @@ const validatorResetRows = 1024
 // type chType, because the driver does no lenient conversion of its own. A nil
 // value means the log line had no value for field: it stays nil, which the
 // driver stores as NULL in nullable columns and as the type's zero value in
-// others. Date and time columns have no sensible zero value, so nil is an
-// error there unless the column is nullable.
+// others. Date and time columns have no sensible zero value, and enums may have
+// none, so nil is an error there unless the column is nullable.
 func convertValue(field string, value any, chType string) (any, error) {
 	base, nullable := baseColumnType(chType)
-	if s, ok := value.(string); ok && isNoValue(s, base, nullable) {
+	if s, ok := value.(string); ok && isNoValue(s, base) {
 		value = nil
 	}
 	if value == nil {
-		if !nullable && strings.HasPrefix(base, "Date") {
+		if !nullable && (strings.HasPrefix(base, "Date") || strings.HasPrefix(base, "Enum") && !enumHasZero.MatchString(base)) {
 			return nil, fmt.Errorf("missing value for %s", base)
 		}
 		return nil, nil
@@ -59,28 +60,23 @@ func convertValue(field string, value any, chType string) (any, error) {
 			return v != 0, nil
 		}
 	case strings.HasPrefix(base, "Decimal"):
-		return convertDecimal(field, value)
+		return convertDecimal(field, value, base)
 	case strings.HasPrefix(base, "Date"):
-		return convertUnixTime(value), nil
+		return convertUnixTime(value, base)
 	case strings.HasPrefix(base, "Enum"):
-		if n, ok := value.(int64); ok {
-			if name := strconv.FormatInt(n, 10); enumHas(base, name) {
-				return name, nil
-			}
-			return int(n), nil
-		}
+		return convertEnum(field, value, base)
 	}
 	return value, nil
 }
 
 // isNoValue reports whether s, as logged by NGINX, means that a column of type
 // base gets no value.
-func isNoValue(s, base string, nullable bool) bool {
+func isNoValue(s, base string) bool {
 	if s != "" && s != "-" {
 		return false
 	}
 	if strings.HasPrefix(base, "Enum") {
-		return nullable && !enumHas(base, s)
+		return !enumHas(base, s)
 	}
 	for _, prefix := range []string{"Bool", "Date", "Decimal", "IPv4", "IPv6", "UUID"} {
 		if strings.HasPrefix(base, prefix) {
@@ -90,42 +86,84 @@ func isNoValue(s, base string, nullable bool) bool {
 	return false // text, or a number, which has its own check
 }
 
+// enumHasZero matches enum types with an element for 0, the driver's default.
+var enumHasZero = regexp.MustCompile(`' = 0[,)]`)
+
 // enumHas reports whether the enum type base has an element called name.
 func enumHas(base, name string) bool {
 	return strings.Contains(base, "'"+name+"'")
 }
 
+// convertEnum returns the name of an enum element, or its number if there is no
+// element with that name.
+func convertEnum(field string, value any, base string) (any, error) {
+	if s, ok := value.(string); ok {
+		if enumHas(base, s) {
+			return s, nil
+		}
+		number, err := toNumber(field, s)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not in %s", s, base)
+		}
+		value = number
+	}
+	n, ok := value.(int64)
+	if !ok {
+		return nil, fmt.Errorf("%v is not in %s", value, base)
+	}
+	if name := strconv.FormatInt(n, 10); enumHas(base, name) {
+		return name, nil
+	}
+	// The driver looks only at the lowest bits, so check the range here.
+	if strings.HasPrefix(base, "Enum8") && n != int64(int8(n)) || n != int64(int16(n)) {
+		return nil, fmt.Errorf("value %d out of range for %s", n, base)
+	}
+	return int(n), nil
+}
+
 // convertDecimal returns value as text, because the driver takes no numbers for
-// decimal columns.
-func convertDecimal(field string, value any) (any, error) {
+// decimal columns. A single number logged as text stays exact.
+func convertDecimal(field string, value any, base string) (any, error) {
+	if s, ok := value.(string); ok && !strings.ContainsAny(s, ",:") {
+		return strings.TrimSpace(s), nil
+	}
 	number, err := toNumber(field, value)
 	if err != nil || number == nil {
 		return nil, err
 	}
-	if f, ok := number.(float64); ok {
-		return strconv.FormatFloat(f, 'f', -1, 64), nil
+	f, ok := number.(float64)
+	if !ok {
+		return strconv.FormatInt(number.(int64), 10), nil
 	}
-	return strconv.FormatInt(number.(int64), 10), nil
+	// The driver cuts off digits, which would make 0.1 + 0.7 = 0.799.
+	scale := 0
+	if _, after, ok := strings.Cut(base, ","); ok {
+		if scale, err = strconv.Atoi(strings.Trim(after, " )")); err != nil {
+			return nil, fmt.Errorf("unsupported type %s", base)
+		}
+	}
+	return strconv.FormatFloat(f, 'f', scale, 64), nil
 }
 
-// convertUnixTime converts seconds since 1970, as in $msec, to a time. Other
-// values are left to the driver, which reads dates written as text.
-func convertUnixTime(value any) any {
-	if s, ok := value.(string); ok {
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			return value
-		}
-		value = f
-	}
+// convertUnixTime converts a number of seconds since 1970, as in $msec, to a
+// time. Text is left to the driver, which reads written dates: a number in it
+// could also mean milliseconds or a date without separators.
+func convertUnixTime(value any, base string) (any, error) {
+	var seconds float64
 	switch v := value.(type) {
 	case int64:
-		return time.Unix(v, 0).UTC()
+		seconds = float64(v)
 	case float64:
-		// A float64 can't hold nanoseconds of the current time.
-		return time.UnixMicro(int64(math.Round(v * 1e6))).UTC()
+		seconds = v
+	default:
+		return value, nil
 	}
-	return value
+	// The driver stores times outside the range of the column as other times.
+	// This is the range of DateTime, up to the year 2106.
+	if !(seconds >= 0 && seconds <= math.MaxUint32) {
+		return nil, fmt.Errorf("value %v out of range for %s", value, base)
+	}
+	return time.UnixMicro(int64(math.Round(seconds * 1e6))).UTC(), nil
 }
 
 // baseColumnType strips Nullable and LowCardinality wrappers from chType and
