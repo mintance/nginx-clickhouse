@@ -256,7 +256,7 @@ func TestIntegrationRejectedIPv6DoesNotBlockRows(t *testing.T) {
 }
 
 func TestIntegrationOtherColumnTypes(t *testing.T) {
-	createIntegrationTable(t, "other_types", "Took Decimal(10, 3), Time DateTime64(3), Https Bool, Forwarded Nullable(IPv6), Status Enum16('ok' = 200, 'missing' = 404)")
+	createIntegrationTable(t, "other_types", "Took Decimal(10, 3), Time DateTime64(3), Https Bool, Forwarded Nullable(IPv6), Status Enum8('200' = 1, '404' = 2)")
 	client := customClient("other_types", map[string]string{
 		"Took": "request_time", "Time": "msec", "Https": "https", "Forwarded": "http_x_forwarded_for", "Status": "status",
 	})
@@ -277,7 +277,7 @@ func TestIntegrationOtherColumnTypes(t *testing.T) {
 	if err := c.QueryRow(context.Background(), "SELECT arrayStringConcat(arraySort(groupArray(concat(toString(Took), ' ', toString(toUnixTimestamp64Milli(Time)), ' ', toString(Https), ' ', ifNull(toString(Forwarded), 'NULL'), ' ', toString(Status)))), '; ') FROM other_types").Scan(&got); err != nil {
 		t.Fatal(err)
 	}
-	if want := "0 1798594000123 false NULL missing; 0.123 1798594000123 true ::1 ok"; got != want {
+	if want := "0 1798594000123 false NULL 404; 0.123 1798594000123 true ::1 200"; got != want {
 		t.Errorf("stored %q, want %q", got, want)
 	}
 }

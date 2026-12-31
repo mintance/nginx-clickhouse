@@ -60,24 +60,23 @@ func TestConvertValue(t *testing.T) {
 		{"msec to datetime64", "msec", "DateTime64(3)", 1798594000.123, time.UnixMilli(1798594000123), false},
 		{"milliseconds", "x", "DateTime64(3)", int64(1798594000123), nil, true},
 		{"not a time", "x", "DateTime", math.NaN(), nil, true},
-		{"negative time", "x", "Date", int64(-1), nil, true},
+		{"negative time", "x", "DateTime", int64(-1), nil, true},
+		{"decimal with large scale", "msec", "Decimal(20, 9)", 1798594000.123, "1798594000.123000", false},
 		{"seconds to datetime", "x", "DateTime", int64(1798594000), time.Unix(1798594000, 0), false},
 		{"date text", "x", "Date", "2026-12-30", "2026-12-30", false},
 		{"date dash", "x", "Date", "-", nil, true},
-		{"enum value", "status", "Enum16('ok' = 200)", int64(200), 200, false},
 		{"enum name", "status", "Enum8('200' = 1)", int64(200), "200", false},
+		{"enum text", "x", `Enum8('it\'s' = 1)`, "it's", "it's", false},
+		{"enum last status", "upstream_status", "Enum8('200' = 1, '502' = 2)", "502, 200", "200", false},
+		{"enum bad status list", "upstream_status", "Enum8('200' = 1)", "a, b", nil, true},
+		{"enum no status", "upstream_status", "Nullable(Enum8('200' = 1))", "-, -", nil, false},
+		{"enum no status not nullable", "upstream_status", "Enum8('200' = 0)", "-, -", nil, true},
 		{"enum dash", "x", "Nullable(Enum8('a' = 1))", "-", nil, false},
-		{"enum missing", "status", "Enum16('ok' = 200)", nil, nil, true},
-		{"enum missing dash", "x", "Enum16('ok' = 200)", "-", nil, true},
+		{"enum has dash", "x", "Nullable(Enum8('a' = 1, '-' = 2))", "-", "-", false},
+		{"enum has empty", "x", "Nullable(Enum8('' = 1))", "", "", false},
+		{"enum missing", "status", "Enum16('200' = 200)", nil, nil, true},
 		{"enum missing with zero", "x", "Enum8('none' = 0, 'a' = 1)", nil, nil, false},
 		{"enum missing without zero", "x", "Enum8('a' = 10)", nil, nil, true},
-		{"enum text number", "upstream_status", "Enum16('ok' = 200)", "502, 200", 200, false},
-		{"enum unknown text", "x", "Enum8('a' = 1)", "b", nil, true},
-		{"enum fraction", "x", "Enum8('a' = 1)", 1.5, nil, true},
-		{"enum8 overflow", "bytes_sent", "Enum8('empty' = 0)", int64(256), nil, true},
-		{"enum16 overflow", "bytes_sent", "Enum16('empty' = 0)", int64(65536), nil, true},
-		{"enum has dash", "x", "Nullable(Enum8('-' = 1))", "-", "-", false},
-		{"enum8 negative", "x", "Enum8('a' = -1)", int64(-1), -1, false},
 		{"ip dash", "http_x_forwarded_for", "Nullable(IPv6)", "-", nil, false},
 		{"ip empty", "http_x_forwarded_for", "IPv4", "", nil, false},
 		{"uuid dash", "x", "LowCardinality(Nullable(UUID))", "-", nil, false},
@@ -121,15 +120,13 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 		{"DateTime", []any{1798594000.123, int64(1798594000)}},
 		{"DateTime64(3)", []any{1798594000.123, "2026-12-30 10:00:00"}},
 		{"Nullable(DateTime64(3))", []any{"-"}},
-		{"Date", []any{1798594000.123, "2026-12-30"}},
-		{"Enum8('a' = 1, '200' = 2)", []any{"a", int64(1), int64(200)}},
-		{"Enum16('ok' = 200)", []any{int64(200)}},
+		{"Date", []any{"2026-12-30"}},
+		{"Enum8('a' = 1, '200' = 2)", []any{"a", int64(200), "200"}},
 		{"Nullable(Enum8('a' = 1))", []any{"-"}},
 		{"IPv4", []any{"1.2.3.4", "-"}},
 		{"Nullable(IPv6)", []any{"::1", "-", ""}},
 		{"UUID", []any{"-"}},
 		{"Bool", []any{"on", "off", "-", ""}},
-		{"Enum8('no' = 0, 'yes' = 1)", []any{"1", "0", "-", nil}},
 	} {
 		col, err := column.Type(tt.typ).Column("c", &column.ServerContext{Timezone: time.UTC})
 		if err != nil {
@@ -147,10 +144,11 @@ func TestConvertedValuesFitColumns(t *testing.T) {
 	}
 }
 
-// Text that is no value of the column's type must not be stored as something else.
-func TestBadTextIsRejected(t *testing.T) {
-	for typ, value := range map[string]string{
-		"Decimal(10, 3)": "abc", "DateTime64(3)": "1798594000123", "DateTime": "1798594000123", "Date": "20261230", "IPv6": "unknown", "UUID": "x",
+// What is no value of the column's type must not be stored as something else.
+func TestBadValuesAreRejected(t *testing.T) {
+	for typ, value := range map[string]any{
+		"Decimal(10, 3)": "abc", "DateTime64(3)": "1798594000123", "DateTime": "1798594000123", "Date": "20261230", "Date32": 1798594000.123,
+		"IPv6": "unknown", "UUID": "x", "Enum8('HIT' = 0, 'MISS' = 1)": "-", "Enum8('0' = 1, '1' = 2)": int64(2), "Enum8('empty' = 0)": int64(256),
 	} {
 		v := newRowValidator(nil)
 		col, err := column.Type(typ).Column("c", &column.ServerContext{Timezone: time.UTC})
@@ -163,7 +161,7 @@ func TestBadTextIsRejected(t *testing.T) {
 			_, err = v.validate([]string{"c"}, []any{got})
 		}
 		if err == nil {
-			t.Errorf("%q in %s: stored as %v, want an error", value, typ, got)
+			t.Errorf("%v in %s: stored as %v, want an error", value, typ, got)
 		}
 	}
 }

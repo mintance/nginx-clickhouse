@@ -25,8 +25,18 @@ const validatorResetRows = 1024
 // none, so nil is an error there unless the column is nullable.
 func convertValue(field string, value any, chType string) (any, error) {
 	base, nullable := baseColumnType(chType)
-	if s, ok := value.(string); ok && isNoValue(s, base) {
-		value = nil
+	if s, ok := value.(string); ok {
+		if isNoValue(s, base, nullable) {
+			value = nil
+		} else if field == "upstream_status" && strings.HasPrefix(base, "Enum") && strings.ContainsAny(s, ",:") {
+			var err error
+			if value, err = toNumber(field, s); err != nil { // the last status
+				return nil, err
+			}
+			if value == nil && !nullable {
+				return nil, fmt.Errorf("missing value for %s", base)
+			}
+		}
 	}
 	if value == nil {
 		if !nullable && (strings.HasPrefix(base, "Date") || strings.HasPrefix(base, "Enum") && !enumHasZero.MatchString(base)) {
@@ -61,22 +71,26 @@ func convertValue(field string, value any, chType string) (any, error) {
 		}
 	case strings.HasPrefix(base, "Decimal"):
 		return convertDecimal(field, value, base)
-	case strings.HasPrefix(base, "Date"):
+	case strings.HasPrefix(base, "DateTime"): // the day for Date would depend on a time zone
 		return convertUnixTime(value, base)
 	case strings.HasPrefix(base, "Enum"):
-		return convertEnum(field, value, base)
+		// Only names count. The numbers of the elements are internal to ClickHouse.
+		if n, ok := value.(int64); ok {
+			return strconv.FormatInt(n, 10), nil
+		}
 	}
 	return value, nil
 }
 
 // isNoValue reports whether s, as logged by NGINX, means that a column of type
 // base gets no value.
-func isNoValue(s, base string) bool {
+func isNoValue(s, base string, nullable bool) bool {
 	if s != "" && s != "-" {
 		return false
 	}
 	if strings.HasPrefix(base, "Enum") {
-		return !enumHas(base, s)
+		element := "'" + s + "' = "
+		return nullable && !strings.Contains(base, "("+element) && !strings.Contains(base, ", "+element)
 	}
 	for _, prefix := range []string{"Bool", "Date", "Decimal", "IPv4", "IPv6", "UUID"} {
 		if strings.HasPrefix(base, prefix) {
@@ -88,38 +102,6 @@ func isNoValue(s, base string) bool {
 
 // enumHasZero matches enum types with an element for 0, the driver's default.
 var enumHasZero = regexp.MustCompile(`' = 0[,)]`)
-
-// enumHas reports whether the enum type base has an element called name.
-func enumHas(base, name string) bool {
-	return strings.Contains(base, "'"+name+"'")
-}
-
-// convertEnum returns the name of an enum element, or its number if there is no
-// element with that name.
-func convertEnum(field string, value any, base string) (any, error) {
-	if s, ok := value.(string); ok {
-		if enumHas(base, s) {
-			return s, nil
-		}
-		number, err := toNumber(field, s)
-		if err != nil {
-			return nil, fmt.Errorf("%q is not in %s", s, base)
-		}
-		value = number
-	}
-	n, ok := value.(int64)
-	if !ok {
-		return nil, fmt.Errorf("%v is not in %s", value, base)
-	}
-	if name := strconv.FormatInt(n, 10); enumHas(base, name) {
-		return name, nil
-	}
-	// The driver looks only at the lowest bits, so check the range here.
-	if strings.HasPrefix(base, "Enum8") && n != int64(int8(n)) || n != int64(int16(n)) {
-		return nil, fmt.Errorf("value %d out of range for %s", n, base)
-	}
-	return int(n), nil
-}
 
 // convertDecimal returns value as text, because the driver takes no numbers for
 // decimal columns. A single number logged as text stays exact.
@@ -135,14 +117,16 @@ func convertDecimal(field string, value any, base string) (any, error) {
 	if !ok {
 		return strconv.FormatInt(number.(int64), 10), nil
 	}
-	// The driver cuts off digits, which would make 0.1 + 0.7 = 0.799.
+	// Round, because the driver cuts off digits, which would make 0.1 + 0.7 =
+	// 0.799. NGINX logs milliseconds; more than 6 digits would show the
+	// inaccuracy of the float64.
 	scale := 0
 	if _, after, ok := strings.Cut(base, ","); ok {
 		if scale, err = strconv.Atoi(strings.Trim(after, " )")); err != nil {
 			return nil, fmt.Errorf("unsupported type %s", base)
 		}
 	}
-	return strconv.FormatFloat(f, 'f', scale, 64), nil
+	return strconv.FormatFloat(f, 'f', min(scale, 6), 64), nil
 }
 
 // convertUnixTime converts a number of seconds since 1970, as in $msec, to a

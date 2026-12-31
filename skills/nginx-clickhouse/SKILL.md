@@ -31,7 +31,7 @@ The [README](https://github.com/mintance/nginx-clickhouse#readme) documents ever
 - `nginx.log_format` must match the format that the site's `access_log` uses, character for character.
 - In text formats, put `$upstream_*` variables in quotes, in NGINX too: `"$upstream_response_time"`. They can hold several values, such as `0.900, 0.400`. Without quotes only the first is read, and no error is shown.
 - Map `$time_local` or `$time_iso8601` to a `DateTime` column. Before v1.0.23, `$time_iso8601` values were rejected there.
-- Numbers can also go to `Decimal` or `Enum`, `$msec` to `DateTime64(3)`, and `$https` to `Bool`. `-` and empty values become `NULL` in nullable `IPv4`, `IPv6` and `UUID` columns. Before v1.0.25, such rows were rejected.
+- Numbers can also go to `Decimal`, `$msec` to `DateTime64(3)`, `$https` to `Bool`, and `$status` to an `Enum` with elements named `'200'`, `'404'` and so on. `-` and empty values become `NULL` in nullable `IPv4`, `IPv6` and `UUID` columns. Before v1.0.25, such rows were rejected.
 
 **Time zones**
 - Times are stored as the exact moment, using the offset in the log. ClickHouse shows it in the time zone of the column or the server.
