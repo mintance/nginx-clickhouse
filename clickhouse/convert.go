@@ -26,7 +26,7 @@ const validatorResetRows = 1024
 func convertValue(field string, value any, chType string) (any, error) {
 	base, nullable := baseColumnType(chType)
 	if s, ok := value.(string); ok {
-		if field == "upstream_status" && strings.HasPrefix(base, "Enum") {
+		if field == "upstream_status" && strings.HasPrefix(base, "Enum") && strings.ContainsAny(s, ",:") {
 			s = lastStatus(s)
 			value = s
 		}

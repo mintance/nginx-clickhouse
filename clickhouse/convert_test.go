@@ -72,6 +72,9 @@ func TestConvertValue(t *testing.T) {
 		{"enum name", "status", "Enum8('009' = 1)", "009", "009", false},
 		{"enum text", "x", `Enum8('it\'s' = 1)`, "it's", "it's", false},
 		{"enum last status", "upstream_status", "Enum8('200' = 1, '502' = 2)", "502, 200", "200", false},
+		{"enum empty status", "upstream_status", "Enum8('' = 0, '200' = 1)", "", "", false},
+		{"enum nullable empty status", "upstream_status", "Nullable(Enum8('' = 1))", "", "", false},
+		{"enum one status", "upstream_status", "Enum8('200' = 1)", "200", "200", false},
 		{"enum no status", "upstream_status", "Nullable(Enum8('200' = 1))", "-, -", nil, false},
 		{"enum no status not nullable", "upstream_status", "Enum8('200' = 0)", "-, -", "-", false}, // the driver rejects it
 		{"enum dash", "x", "Nullable(Enum8('a' = 1))", "-", nil, false},
