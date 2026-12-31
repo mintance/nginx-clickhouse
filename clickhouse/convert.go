@@ -3,6 +3,7 @@ package clickhouse
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,12 +21,21 @@ const validatorResetRows = 1024
 // type chType, because the driver does no lenient conversion of its own. A nil
 // value means the log line had no value for field: it stays nil, which the
 // driver stores as NULL in nullable columns and as the type's zero value in
-// others. Date and time columns have no sensible zero value, so nil is an
-// error there unless the column is nullable.
+// others. Date and time columns have no sensible zero value, and enums may have
+// none, so nil is an error there unless the column is nullable.
 func convertValue(field string, value any, chType string) (any, error) {
 	base, nullable := baseColumnType(chType)
+	if s, ok := value.(string); ok {
+		if field == "upstream_status" && strings.HasPrefix(base, "Enum") && strings.ContainsAny(s, ",:") {
+			s = lastStatus(s)
+			value = s
+		}
+		if isNoValue(s, base, nullable) {
+			value = nil
+		}
+	}
 	if value == nil {
-		if !nullable && strings.HasPrefix(base, "Date") {
+		if !nullable && (strings.HasPrefix(base, "Date") || strings.HasPrefix(base, "Enum") && !enumHasZero.MatchString(base)) {
 			return nil, fmt.Errorf("missing value for %s", base)
 		}
 		return nil, nil
@@ -45,12 +55,112 @@ func convertValue(field string, value any, chType string) (any, error) {
 	case base == "Bool":
 		switch v := value.(type) {
 		case string:
+			switch strings.ToLower(v) {
+			case "on", "yes": // as in $https
+				return true, nil
+			case "off", "no":
+				return false, nil
+			}
 			return strconv.ParseBool(v)
 		case int64:
 			return v != 0, nil
 		}
+	case strings.HasPrefix(base, "Decimal"):
+		return convertDecimal(field, value, base)
+	case strings.HasPrefix(base, "DateTime"): // the day for Date would depend on a time zone
+		// Other numbers are durations and sizes.
+		if field == "msec" {
+			return convertUnixTime(value, base)
+		}
 	}
 	return value, nil
+}
+
+// isNoValue reports whether s, as logged by NGINX, means that a column of type
+// base gets no value.
+func isNoValue(s, base string, nullable bool) bool {
+	if s != "" && s != "-" {
+		return false
+	}
+	if strings.HasPrefix(base, "Enum") {
+		element := "'" + s + "' = "
+		return nullable && !strings.Contains(base, "("+element) && !strings.Contains(base, ", "+element)
+	}
+	for _, prefix := range []string{"Bool", "Date", "Decimal", "IPv4", "IPv6", "UUID"} {
+		if strings.HasPrefix(base, prefix) {
+			return true
+		}
+	}
+	return false // text, or a number, which has its own check
+}
+
+// lastStatus returns the status of the last upstream that NGINX tried, or "-" if
+// none answered.
+func lastStatus(s string) string {
+	last := "-"
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ':' }) {
+		if part = strings.TrimSpace(part); part != "" && part != "-" {
+			last = part
+		}
+	}
+	return last
+}
+
+// enumHasZero matches enum types with an element for 0, the driver's default.
+var enumHasZero = regexp.MustCompile(`' = 0[,)]`)
+
+// convertDecimal returns value as text, because the driver takes no numbers for
+// decimal columns. It rounds, because the driver cuts off digits, which would
+// make 0.1 + 0.7 = 0.799.
+func convertDecimal(field string, value any, base string) (any, error) {
+	scale := 0
+	if _, after, ok := strings.Cut(base, ","); ok {
+		var err error
+		if scale, err = strconv.Atoi(strings.Trim(after, " )")); err != nil {
+			return nil, fmt.Errorf("unsupported type %s", base)
+		}
+	}
+	text, isText := value.(string)
+	isText = isText && !strings.ContainsAny(text, ",:") // not a list
+	if isText {
+		// Text that fits, or that is too long for a float64, stays as it is.
+		text = strings.TrimSpace(text)
+		if _, digits, _ := strings.Cut(text, "."); len(digits) <= scale || len(text) > 16 {
+			return text, nil
+		}
+	}
+	number, err := toNumber(field, value)
+	if err != nil || number == nil {
+		return nil, err
+	}
+	f, ok := number.(float64)
+	if !ok {
+		return strconv.FormatInt(number.(int64), 10), nil
+	}
+	if !isText {
+		scale = min(scale, 6) // NGINX logs milliseconds, and more digits would be noise
+	}
+	return strconv.FormatFloat(f, 'f', scale, 64), nil
+}
+
+// convertUnixTime converts $msec, a number of seconds since 1970, to a time. Text is left to the driver, which reads written dates: a number in it
+// could also mean milliseconds or a date without separators.
+func convertUnixTime(value any, base string) (any, error) {
+	var seconds float64
+	switch v := value.(type) {
+	case int64:
+		seconds = float64(v)
+	case float64:
+		seconds = v
+	default:
+		return value, nil
+	}
+	// The driver stores times outside the range of the column as other times.
+	// This is the range of DateTime, up to the year 2106.
+	if !(seconds >= 0 && seconds <= math.MaxUint32) {
+		return nil, fmt.Errorf("value %v out of range for %s", value, base)
+	}
+	return time.UnixMicro(int64(math.Round(seconds * 1e6))).UTC(), nil
 }
 
 // baseColumnType strips Nullable and LowCardinality wrappers from chType and
@@ -68,6 +178,14 @@ func baseColumnType(chType string) (base string, nullable bool) {
 		}
 		return base, nullable
 	}
+}
+
+// keepsText reports whether values for a column of type chType are best taken from
+// the text as logged. Enum names can have leading zeros, as in status 009, and
+// decimals are exact.
+func keepsText(chType string) bool {
+	base, _ := baseColumnType(chType)
+	return isStringType(chType) || strings.HasPrefix(base, "Enum") || strings.HasPrefix(base, "Decimal")
 }
 
 // isStringType reports whether chType stores text.

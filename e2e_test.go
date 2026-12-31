@@ -522,6 +522,23 @@ func TestIntegrationRestart(t *testing.T) {
 	}
 }
 
+// TestIntegrationParseBadConfig checks that -parse fails for a config that the
+// service would not start with, although the lines are fine.
+func TestIntegrationParseBadConfig(t *testing.T) {
+	for old, new := range map[string]string{
+		"  columns:":       "  colums:",                // unknown key, so no columns
+		"  log_type: main": "  log_type: main\n  x: 1", // only an unknown key
+	} {
+		cfgPath := writeTestConfig(t, "/dev/null")
+		replaceInFile(t, cfgPath, old, new)
+		cmd := exec.Command(buildBinary(t), "-parse", "-config_path", cfgPath)
+		cmd.Stdin = strings.NewReader(testLogLines)
+		if out, err := cmd.Output(); err == nil || strings.Count(string(out), "\n") != 3 {
+			t.Errorf("%q: got error %v and output %s, want a failure and 3 lines", new, err, out)
+		}
+	}
+}
+
 // TestIntegrationStopWhilePaused checks that lines are not lost if the service
 // stops while its buffer is full and ClickHouse is down.
 func TestIntegrationStopWhilePaused(t *testing.T) {

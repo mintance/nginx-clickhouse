@@ -255,6 +255,33 @@ func TestIntegrationRejectedIPv6DoesNotBlockRows(t *testing.T) {
 	}
 }
 
+func TestIntegrationOtherColumnTypes(t *testing.T) {
+	createIntegrationTable(t, "other_types", "Took Decimal(10, 3), Time DateTime64(3), Https Bool, Forwarded Nullable(IPv6), Status Enum8('200' = 1, '404' = 2)")
+	client := customClient("other_types", map[string]string{
+		"Took": "request_time", "Time": "msec", "Https": "https", "Forwarded": "http_x_forwarded_for", "Status": "status",
+	})
+	defer client.Close()
+	rejected, err := client.Save(logEntries(t,
+		map[string]string{"request_time": "0.123", "msec": "1798594000.123", "https": "on", "http_x_forwarded_for": "::1", "status": "200"},
+		map[string]string{"request_time": "-", "msec": "1798594000.123", "https": "-", "http_x_forwarded_for": "-", "status": "404"},
+	))
+	if err != nil || rejected != 0 {
+		t.Fatalf("Save: rejected=%d err=%v", rejected, err)
+	}
+	c, err := clickhouse.Open(testConnOpts("test_nginx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var got string
+	if err := c.QueryRow(context.Background(), "SELECT arrayStringConcat(arraySort(groupArray(concat(toString(Took), ' ', toString(toUnixTimestamp64Milli(Time)), ' ', toString(Https), ' ', ifNull(toString(Forwarded), 'NULL'), ' ', toString(Status)))), '; ') FROM other_types").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "0 1798594000123 false NULL 404; 0.123 1798594000123 true ::1 200"; got != want {
+		t.Errorf("stored %q, want %q", got, want)
+	}
+}
+
 func TestIntegrationTimeISO8601(t *testing.T) {
 	createIntegrationTable(t, "time_iso8601", "Time DateTime, Text String")
 	client := customClient("time_iso8601", map[string]string{"Time": "time_iso8601", "Text": "time_iso8601"})
